@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# 테스트 / 도구
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# 모델 가중치·영상 (용량이 커서 저장소에 넣지 않음)
+*.pt
+*.onnx
+*.tflite
+*.mp4
+*.avi
+runs/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store

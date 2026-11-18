@@ -1,0 +1,329 @@
+"""
+config.py — 영상 인식 파트 전체에서 쓰는 설정값과 클래스 사전정보.
+
+모든 수치는 지금까지 정한 기본값이다. 실제 카메라와 환경에 맞게 바꿀 수 있도록 dataclass 로 묶었다.
+
+- CameraModel     : 카메라 내부 파라미터(fx, fy, cx, cy)와 장착 상태(높이, 숙인 각도)
+- CorridorConfig  : 사용자 진행 통로(정면 경로)의 크기와 예측 시간
+- FeatureConfig   : 트랙 특징(TTC 등) 계산 창 길이, 임계값, 신뢰 판단 기준
+- TrackerConfig   : ByteTrack 방식 추적기의 임계값
+- DetectorConfig  : YOLO 검출기 설정
+- OutputConfig    : 출력 형식(frames 창 길이, 이미지 포함 방식, 출력할 검출 기준)
+- ClassPrior      : 클래스별 실제 높이·불확실도·범주·지면 접지 여부 (CLASS_PRIORS)
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Dict, Optional, Tuple
+
+
+# ---------------------------------------------------------------------------
+# 카메라
+# ---------------------------------------------------------------------------
+@dataclass
+class CameraModel:
+    """핀홀 카메라 모델 + 평지 가정에 필요한 값들.
+
+    거리(m)를 추정할 때만 쓰인다. TTC(충돌까지 남은 시간)는 bbox 크기 변화만으로 계산하므로
+    이 값들이 조금 틀려도 TTC 자체는 영향을 거의 받지 않는다.
+
+    Attributes:
+        image_width, image_height: 원본 영상 해상도(px). bbox 좌표도 이 해상도 기준이어야 한다.
+        hfov_deg: 수평 화각(도). fx 를 모를 때 fx = (W/2) / tan(hfov/2) 로 계산하는 데 쓴다.
+        height_m: 카메라의 지면 높이(m). 가슴 착용을 가정해 기본 1.2 m.
+        pitch_deg: 카메라가 아래로 숙인 각도(도, 아래가 +). 기본 5도.
+        fx, fy: 초점거리(px). 캘리브레이션 값이 있으면 직접 넣는다. 없으면 hfov 로 계산.
+        cx, cy: 주점(px). 없으면 영상 중앙.
+        calibrated: 캘리브레이션 값을 넣었으면 True (기록용).
+    """
+
+    image_width: int
+    image_height: int
+    hfov_deg: float = 70.0
+    height_m: float = 1.2
+    pitch_deg: float = 5.0
+    fx: Optional[float] = None
+    fy: Optional[float] = None
+    cx: Optional[float] = None
+    cy: Optional[float] = None
+    calibrated: bool = False
+
+    def __post_init__(self) -> None:
+        """비어 있는 내부 파라미터를 채운다.
+
+        - fx: 수평 화각으로부터 계산 (화면 절반 폭 / tan(화각의 절반))
+        - fy: 정사각 픽셀을 가정해 fx 와 같게
+        - cx, cy: 영상 중앙
+        """
+        if self.fx is None:
+            self.fx = (self.image_width / 2.0) / math.tan(math.radians(self.hfov_deg) / 2.0)
+        if self.fy is None:
+            self.fy = self.fx
+        if self.cx is None:
+            self.cx = self.image_width / 2.0
+        if self.cy is None:
+            self.cy = self.image_height / 2.0
+
+    def resized(self, image_width: int, image_height: int) -> CameraModel:
+        """같은 카메라를 다른 해상도로 받을 때의 카메라 모델을 만든다.
+
+        영상을 단순히 확대·축소한 경우(예: ESP32 설정을 VGA → QVGA 로 변경)를 가정해
+        fx, cx 는 가로 배율, fy, cy 는 세로 배율만큼 바꾼다. 높이·기울기·화각은 그대로 둔다.
+
+        Args:
+            image_width, image_height: 새 해상도(px).
+
+        Returns:
+            새 CameraModel (원래 객체는 바꾸지 않음).
+        """
+        sx = image_width / float(self.image_width)
+        sy = image_height / float(self.image_height)
+        return CameraModel(
+            image_width=int(image_width),
+            image_height=int(image_height),
+            hfov_deg=self.hfov_deg,
+            height_m=self.height_m,
+            pitch_deg=self.pitch_deg,
+            fx=self.fx * sx,
+            fy=self.fy * sy,
+            cx=self.cx * sx,
+            cy=self.cy * sy,
+            calibrated=self.calibrated,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 진행 통로 / 특징 추출
+# ---------------------------------------------------------------------------
+@dataclass
+class CorridorConfig:
+    """사용자 진행 통로(정면 경로)의 정의.
+
+    Attributes:
+        half_width_m: 통로 반폭(m). 어깨폭의 절반(약 0.25 m)에 여유를 더한 값.
+            흰지팡이 스윕 폭에 맞춰 조정한다. 물체 자신의 반폭은 판정할 때 따로 더한다.
+        max_range_m: 이보다 먼 물체는 '지금 통로 안'으로 보지 않는다.
+        horizon_s: 경로 예측 시간 지평(s). TTC 가 이보다 길면 접촉 시점 위치를 예측하지 않는다.
+        fallback_band_ratio: 거리를 모를 때 화면 중앙 ±(비율 × 화면 폭)을 통로로 간주한다.
+    """
+
+    half_width_m: float = 0.6
+    max_range_m: float = 8.0
+    horizon_s: float = 4.0
+    fallback_band_ratio: float = 0.25
+
+
+# reliable=False 로 만드는 품질 플래그 (features.TrackFeatures.reliable 에서 사용)
+UNRELIABLE_FLAGS = frozenset({
+    "few_obs",            # 관측이 너무 적음 (기본 3번 미만)
+    "scale_unavailable",  # bbox 가 위·아래와 좌·우 모두 잘려 크기 변화를 계산할 수 없음
+    "small_bbox",         # bbox 가 너무 작아 크기 변화가 잡음에 묻힘
+    "poor_fit",           # 1/h 회귀의 적합도(R²)가 낮음
+    "no_distance",        # 거리를 추정할 수 없음
+    "low_confidence",     # 평균 검출 신뢰도가 낮음
+})
+
+
+@dataclass
+class FeatureConfig:
+    """트랙 특징(TTC, 속도, 경로 판정) 계산 설정.
+
+    Attributes:
+        window_s: 회귀에 쓰는 최근 관측 구간(s). 짧으면 민감하고 길면 안정적이다.
+        max_obs: 트랙당 보관하는 최대 관측 수. 30 FPS × window_s 보다 크게 둔다.
+        min_obs: 회귀(TTC 등)를 계산하기 위한 최소 관측 수.
+        border_margin_px: bbox 가 화면 경계에서 이 거리 이내면 '잘림'으로 본다.
+        min_scale_px: bbox 높이(또는 너비)가 이보다 작으면 TTC 를 계산하지 않는다.
+        approach_eps: 확장률 ε 가 이 값을 넘어야 '접근 중'으로 보고 TTC = 1/ε 를 낸다.
+            0.05 /s 는 TTC 20 s 에 해당한다.
+        lateral_speed_eps: 좌우 속도(m/s)가 이 값을 넘으면 횡단 중으로 표시한다.
+        lost_ttl_s: 사라진 트랙을 lost 상태로 계속 계산하는 시간(s).
+        history_ttl_s: 마지막 관측 이후 이 시간이 지나면 트랙 기록을 지운다.
+        ground_angle_sigma_deg: 걸을 때 카메라 기울기가 흔들리는 정도(도).
+            지면 기하 거리의 불확실도를 계산할 때 쓴다.
+        max_distance_m: 거리 추정값의 상한(m).
+        reliable_min_obs: 이보다 관측이 적으면 few_obs (reliable=False).
+        poor_fit_r2: 1/h 회귀의 R² 가 이보다 낮으면 poor_fit (관측 3개 이상일 때만 판단).
+        low_confidence: 평균 신뢰도가 이보다 낮으면 low_confidence.
+    """
+
+    window_s: float = 1.0
+    max_obs: int = 32
+    min_obs: int = 2
+    border_margin_px: float = 2.0
+    min_scale_px: float = 12.0
+    approach_eps: float = 0.05
+    lateral_speed_eps: float = 0.3
+    lost_ttl_s: float = 1.0
+    history_ttl_s: float = 3.0
+    ground_angle_sigma_deg: float = 2.0
+    max_distance_m: float = 30.0
+    reliable_min_obs: int = 3
+    poor_fit_r2: float = 0.5
+    low_confidence: float = 0.4
+
+
+# ---------------------------------------------------------------------------
+# 추적기 / 검출기 / 출력
+# ---------------------------------------------------------------------------
+@dataclass
+class TrackerConfig:
+    """ByteTrack 방식 추적기 설정 (원 논문 구현의 기본값을 따름).
+
+    Attributes:
+        track_high_thresh: 이 이상의 검출은 '고신뢰'로 보고 1차 연결에 쓴다.
+        track_low_thresh: 이 이상 track_high_thresh 미만은 '저신뢰'로 보고 2차 연결에만 쓴다.
+            이미 추적 중인 물체가 가려지거나 흐려져도 끊기지 않게 하는 ByteTrack 의 핵심이다.
+        new_track_thresh: 연결되지 않은 고신뢰 검출이 이 값 이상이면 새 트랙 후보를 만든다.
+        match_thresh: 1차 연결에서 허용하는 최대 비용(1 − IoU). 0.8 이면 IoU 0.2 이상이 필요하다.
+        second_match_thresh: 2차(저신뢰) 연결의 최대 비용.
+        unconfirmed_match_thresh: 새 트랙 후보를 다음 프레임 검출과 연결할 때의 최대 비용.
+        track_buffer: 사라진 트랙을 기다려 주는 기간(프레임, frame_rate 30 기준).
+        frame_rate: 실제 처리 프레임률. 대기 프레임 수 = int(frame_rate / 30 × track_buffer).
+            기본 10 FPS 에서는 10 프레임(약 1초)을 기다린다.
+        fuse_score: True 면 IoU 에 검출 신뢰도를 곱해 연결 비용을 만든다.
+        duplicate_iou_dist: 추적 중 트랙과 사라진 트랙이 이 비용(1 − IoU)보다 가까우면 중복으로 보고 하나를 지운다.
+    """
+
+    track_high_thresh: float = 0.5
+    track_low_thresh: float = 0.1
+    new_track_thresh: float = 0.6
+    match_thresh: float = 0.8
+    second_match_thresh: float = 0.5
+    unconfirmed_match_thresh: float = 0.7
+    track_buffer: int = 30
+    frame_rate: float = 10.0
+    fuse_score: bool = True
+    duplicate_iou_dist: float = 0.15
+
+
+@dataclass
+class DetectorConfig:
+    """YOLO 검출기 설정 (PC 시험용 UltralyticsDetector 에서 사용).
+
+    Attributes:
+        model_path: 가중치 경로. .pt / .onnx / .tflite 등 ultralytics 가 읽는 형식.
+        imgsz: 모델 입력 크기 (높이, 너비). 4:3 카메라에 맞춘 256×320 이 기본.
+        conf: 검출기가 내보낼 최소 신뢰도. ByteTrack 의 저신뢰 연결을 쓰려면
+            TrackerConfig.track_low_thresh 이하로 낮게 둔다.
+        max_det: 프레임당 최대 검출 수.
+        device: 추론 장치 ("cpu", "0" 등). None 이면 ultralytics 기본값.
+    """
+
+    model_path: str = "yolo26n.pt"
+    imgsz: Tuple[int, int] = (256, 320)
+    conf: float = 0.1
+    max_det: int = 100
+    device: Optional[str] = None
+
+
+@dataclass
+class OutputConfig:
+    """출력 형식 설정.
+
+    Attributes:
+        window_frames: 출력 frames 에 담는 최근 프레임 수.
+        keep_images: frames[].image 처리 방식.
+            "all"    = 모든 프레임에 이미지 (합의한 기본 형식)
+            "latest" = 최신 프레임에만 이미지, 나머지는 None
+            "none"   = 모두 None
+        min_untracked_conf: track_id 가 없는 검출을 detections 에 남길 최소 신뢰도.
+            track_id 가 있는 검출은 신뢰도와 상관없이 남긴다.
+    """
+
+    window_frames: int = 3
+    keep_images: str = "all"
+    min_untracked_conf: float = 0.25
+
+
+# ---------------------------------------------------------------------------
+# 클래스 사전정보
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class ClassPrior:
+    """클래스별 사전정보.
+
+    Attributes:
+        height_m: 실제 높이(m). None 이면 크기 기반 거리 추정을 하지 않는다.
+            기둥·가로수처럼 bbox 위쪽이 화면 밖으로 잘리기 쉬운 물체가 해당한다.
+        rel_sigma: 높이의 상대 불확실도. 예: 사람 0.12 = ±12 %.
+        category: "dynamic"(이동체) / "static"(고정체) / "unknown".
+            AI Hub '인도 보행 영상'의 이동체 13종·고정체 16종 분류를 따른다.
+        grounded: 바닥에 닿아 있는 물체인지. False(신호등·표지판처럼 공중에 있는 물체)면
+            bbox 하단이 지면이 아니므로 지면 기하 거리 추정을 하지 않는다.
+    """
+
+    height_m: Optional[float]
+    rel_sigma: float
+    category: str
+    grounded: bool = True
+
+
+# 높이는 대략값이다. 실제 데이터로 보정해서 쓴다.
+CLASS_PRIORS: Dict[str, ClassPrior] = {
+    # 이동체
+    "person": ClassPrior(1.65, 0.12, "dynamic"),
+    "bicycle": ClassPrior(1.05, 0.15, "dynamic"),
+    "car": ClassPrior(1.50, 0.15, "dynamic"),
+    "motorcycle": ClassPrior(1.20, 0.20, "dynamic"),
+    "bus": ClassPrior(3.20, 0.10, "dynamic"),
+    "truck": ClassPrior(3.00, 0.30, "dynamic"),
+    "dog": ClassPrior(0.50, 0.40, "dynamic"),
+    "cat": ClassPrior(0.30, 0.30, "dynamic"),
+    "scooter": ClassPrior(1.10, 0.20, "dynamic"),
+    "stroller": ClassPrior(1.00, 0.15, "dynamic"),
+    "wheelchair": ClassPrior(0.95, 0.20, "dynamic"),
+    "carrier": ClassPrior(1.00, 0.30, "dynamic"),
+    "movable_signage": ClassPrior(1.20, 0.40, "dynamic"),
+    # 고정체
+    "bollard": ClassPrior(0.85, 0.20, "static"),
+    "fire_hydrant": ClassPrior(0.80, 0.25, "static"),
+    "bench": ClassPrior(0.80, 0.25, "static"),
+    "chair": ClassPrior(0.85, 0.20, "static"),
+    "table": ClassPrior(0.75, 0.20, "static"),
+    "potted_plant": ClassPrior(0.80, 0.50, "static"),
+    "kiosk": ClassPrior(1.80, 0.30, "static"),
+    "parking_meter": ClassPrior(1.40, 0.20, "static"),
+    "power_controller": ClassPrior(1.50, 0.30, "static"),
+    "barricade": ClassPrior(1.00, 0.30, "static"),
+    "pole": ClassPrior(None, 0.0, "static"),
+    "tree_trunk": ClassPrior(None, 0.0, "static"),
+    "stop": ClassPrior(None, 0.0, "static"),
+    "traffic_light_controller": ClassPrior(None, 0.0, "static"),
+    "traffic_light": ClassPrior(None, 0.0, "static", grounded=False),
+    "traffic_sign": ClassPrior(None, 0.0, "static", grounded=False),
+    "stop_sign": ClassPrior(None, 0.0, "static", grounded=False),
+}
+
+# 사전정보에 없는 클래스: 크기 정보는 없고, 바닥에 닿아 있다고 가정한다.
+DEFAULT_PRIOR = ClassPrior(None, 0.0, "unknown", grounded=True)
+
+
+def normalize_class_name(name: object) -> str:
+    """클래스 이름을 비교용 표준형으로 바꾼다.
+
+    COCO 는 "fire hydrant", AI Hub 는 "fire_hydrant" 처럼 표기가 달라서
+    소문자로 바꾸고 공백과 하이픈을 밑줄로 통일한다.
+
+    Args:
+        name: 검출기가 준 클래스 이름 (문자열이 아니어도 str() 로 변환).
+
+    Returns:
+        예: "Fire Hydrant" → "fire_hydrant"
+    """
+    return str(name).strip().lower().replace(" ", "_").replace("-", "_")
+
+
+def get_class_prior(name: object, priors: Optional[Dict[str, ClassPrior]] = None) -> ClassPrior:
+    """클래스 이름으로 사전정보를 찾는다. 없으면 DEFAULT_PRIOR 를 돌려준다.
+
+    Args:
+        name: 클래스 이름 (표기는 normalize_class_name 으로 통일해서 찾는다).
+        priors: 사용할 사전정보 표. None 이면 CLASS_PRIORS.
+
+    Returns:
+        해당 클래스의 ClassPrior.
+    """
+    table = CLASS_PRIORS if priors is None else priors
+    return table.get(normalize_class_name(name), DEFAULT_PRIOR)

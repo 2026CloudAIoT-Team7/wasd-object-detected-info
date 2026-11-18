@@ -1,0 +1,12 @@
+# 필수
+numpy
+
+# 선택: 추적기 최적 할당 (없으면 탐욕 할당으로 동작)
+scipy
+
+# 선택: PC 시험용 검출기 / 동영상 예제 (안드로이드에서는 쓰지 않음)
+# ultralytics
+# opencv-python
+
+# 시험
+pytest
