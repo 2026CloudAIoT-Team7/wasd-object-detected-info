@@ -93,6 +93,46 @@ def bearing_deg(tan_phi: float) -> float:
     return math.degrees(math.atan(tan_phi))
 
 
+def rotate_bbox(cam: CameraModel, bbox: Sequence[float], d_yaw: float, d_pitch: float, d_roll: float = 0.0) -> BBox:
+    """카메라 자세가 달랐을 때의 bbox 를 다른 카메라 자세에서 본 위치로 옮긴다 (각도만 바꾸는 순수 회전).
+
+    관측 시점의 카메라 각도가 기준 각도보다 (d_yaw, d_pitch, d_roll) 만큼 더 돌아가 있었다면,
+    그 관측을 기준 자세에서 본 것처럼 bbox 를 반대 방향으로 옮긴다.
+    카메라 중심 이동(걸음의 위아래·좌우 흔들림)은 보정하지 않으므로 카메라 중심이 거의 같은
+    먼 물체에 정확하고, 가까운 물체에는 근사다.
+
+    Args:
+        cam: 카메라 모델 (cx, cy, fx, fy).
+        bbox: [x1, y1, x2, y2] (관측한 화면 좌표, px).
+        d_yaw: 관측 때 카메라가 기준보다 오른쪽(+)으로 돌아 있던 각도(rad). 정지 물체는 왼쪽으로 보였으므로
+            기준 자세로 옮길 때 오른쪽(+)으로 옮긴다.
+        d_pitch: 관측 때 카메라가 기준보다 아래(+)로 숙인 각도(rad). 정지 물체는 위로 보였으므로 아래(+)로 옮긴다.
+        d_roll: 관측 때 영상 내용이 기준보다 화면에서 시계 방향(+)으로 기울어 있던 각도(rad).
+            기준 자세로 옮길 때는 반시계 방향으로 되돌린다.
+
+    Returns:
+        옮긴 bbox. 폭·높이는 (큰 각도에서는 아주 조금 달라지는) 화면 밖으로 나갈 수 있다.
+    """
+    x1, y1, x2, y2 = (float(v) for v in bbox)
+    if d_roll:
+        # 화면이 (관측 때) 기준보다 d_roll 만큼 시계 방향으로 기울어 있었으므로 반시계 방향으로 돌려 기준 자세로 옮긴다.
+        # 박스 중심(가로)과 아래쪽 중심(세로)만 옮기고 크기는 그대로 둔다.
+        w, h = x2 - x1, y2 - y1
+        uc, vc = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+        c, sn = math.cos(d_roll), math.sin(d_roll)
+        uc_r = cam.cx + c * (uc - cam.cx) + sn * (vc - cam.cy)
+        vb_r = cam.cy - sn * (uc - cam.cx) + c * (y2 - cam.cy)
+        x1, x2, y2 = uc_r - 0.5 * w, uc_r + 0.5 * w, vb_r
+        y1 = y2 - h
+    if d_yaw:
+        x1 = cam.cx + cam.fx * math.tan(math.atan((x1 - cam.cx) / cam.fx) + d_yaw)
+        x2 = cam.cx + cam.fx * math.tan(math.atan((x2 - cam.cx) / cam.fx) + d_yaw)
+    if d_pitch:
+        y1 = cam.cy + cam.fy * math.tan(math.atan((y1 - cam.cy) / cam.fy) + d_pitch)
+        y2 = cam.cy + cam.fy * math.tan(math.atan((y2 - cam.cy) / cam.fy) + d_pitch)
+    return x1, y1, x2, y2
+
+
 # ---------------------------------------------------------------------------
 # 거리
 # ---------------------------------------------------------------------------

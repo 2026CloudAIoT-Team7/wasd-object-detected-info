@@ -5,7 +5,7 @@ regression.py — 가중 최소제곱 직선 회귀.
 등속 운동에서 시간에 정확히 선형인 양만 회귀하므로 끝점 지연(lag)이 생기지 않는다.
 
     y = 1/h        (h: bbox 높이)  ∝ 거리 Z      → 기울기로 확장률 ε 와 TTC 계산
-    p = tanφ / h   (φ: 방위각)    ∝ 좌우 위치 X  → 기울기로 좌우 속도 계산
+    p = tanφ / h   (φ: 방위각)    ∝ 좌우 위치 X  → 기울기로 좌우 속도 계산 (표준오차로 믿을 수 있는 속도인지도 판단)
     D_ground(t)    (지면 기하 거리)                → 현재 거리 평활
 
 관측 수가 많아야 10~30개라서 numpy 없이 순수 파이썬으로 계산한다
@@ -13,6 +13,7 @@ regression.py — 가중 최소제곱 직선 회귀.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Optional, Sequence
 
@@ -26,12 +27,14 @@ class LineFit:
         t_mean: 가중 평균 시각. 직선이 지나는 기준점의 t.
         y_mean: 가중 평균 y. 직선이 지나는 기준점의 y.
         r2: 결정계수(0~1). y 가 거의 변하지 않으면 1 로 둔다.
+        slope_se: 기울기의 표준오차 (y 의 단위 / 초). 점이 2개뿐이면 구할 수 없어 None.
     """
 
     slope: float
     t_mean: float
     y_mean: float
     r2: float
+    slope_se: Optional[float] = None
 
     def at(self, t: float) -> float:
         """회귀 직선의 시각 t 에서의 값을 돌려준다.
@@ -83,4 +86,9 @@ def weighted_linear_fit(
     ss_tot = sum(w * (y - y_mean) ** 2 for w, y in zip(weights, ys))
     ss_res = sum(w * (y - y_mean - slope * (t - t_mean)) ** 2 for w, t, y in zip(weights, ts, ys))
     r2 = 1.0 - ss_res / ss_tot if ss_tot > 1e-18 else 1.0
-    return LineFit(slope=slope, t_mean=t_mean, y_mean=y_mean, r2=r2)
+    slope_se = None
+    if n > 2:
+        # 가중 잔차 분산의 불편 추정치 → 기울기의 표준오차 (모두 같은 가중치일 때의 공식과 같다)
+        sigma2 = ss_res / sw * n / (n - 2)
+        slope_se = math.sqrt(max(sigma2, 0.0) / (stt / sw) / n)
+    return LineFit(slope=slope, t_mean=t_mean, y_mean=y_mean, r2=r2, slope_se=slope_se)

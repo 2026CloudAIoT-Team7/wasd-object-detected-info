@@ -152,3 +152,102 @@ def test_example_script_runs():
     result = subprocess.run([sys.executable, str(root / "examples" / "example_window.py")],
                             capture_output=True, text=True, check=True)
     assert '"ttc_s": 1.42' in result.stdout
+
+
+# ------------------------------------------------------------------ 걸음 흔들림 보정 연결
+def _walking_detector(sway_deg=5.0, fps=10.0):
+    """걸음 흔들림이 있는 카메라로 옆에 주차된 차(X=3 m)를 보는 검출기와, 그때의 카메라 각도 목록."""
+    import math
+
+    from gait_scene import bbox_of_static
+    from object_detected_info import CameraRotation
+
+    class Det:
+        def __init__(self):
+            self.k = 0
+
+        def __call__(self, image):
+            t = self.k / fps
+            psi = math.radians(sway_deg) * math.sin(2 * math.pi * 0.9 * t + 0.5)
+            theta = math.radians(2.5) * math.sin(2 * math.pi * 1.8 * t + 0.5)
+            self.rotation = CameraRotation(psi, theta, 0.0)
+            box = bbox_of_static(CAM, 3.0, 16.0 - 1.2 * t, 1.5, 1.8, psi, theta)
+            self.k += 1
+            return [] if box is None else [{"class_id": 2, "class_name": "car", "confidence": 0.9, "bbox": box}]
+
+    return Det()
+
+
+def test_rotation_source_is_used_and_labels_are_stable():
+    det = _walking_detector()
+    calls = []
+
+    def source(image, boxes):
+        calls.append(len(boxes))
+        return det.rotation
+
+    pipeline = HazardPipeline(detector=det, camera=CAM, rotation_source=source)
+    paths = []
+    for k in range(45):
+        out = pipeline.process_image(IMAGE, 100.0 + k / 10.0)
+        paths += [t["path"] for t in out["tracks"]]
+        if pipeline.last_features:
+            f = pipeline.last_features[0]
+            assert f.stabilized is True and f.turn_rate_dps is not None
+    assert len(calls) == 45 and set(paths) <= {"clear", "crossing", "in_path", "entering"}
+    assert paths.count("crossing") == 0 and paths.count("clear") > 0.9 * len(paths)
+
+
+def test_pipeline_works_without_rotation_source():
+    det = _walking_detector()
+    pipeline = HazardPipeline(detector=det, camera=CAM)
+    for k in range(20):
+        out = pipeline.process_image(IMAGE, 100.0 + k / 10.0)
+    assert out["success"] and all(f.stabilized is False for f in pipeline.last_features)
+
+
+def test_rotation_source_failure_does_not_stop_processing():
+    det = _walking_detector()
+
+    def broken(image, boxes):
+        raise RuntimeError("no imu")
+
+    pipeline = HazardPipeline(detector=det, camera=CAM, rotation_source=broken)
+    outs = [pipeline.process_image(IMAGE, 100.0 + k / 10.0) for k in range(5)]
+    assert all(o["success"] for o in outs)
+
+
+def test_reset_clears_rotation_state_and_source():
+    det = _walking_detector()
+
+    class Source:
+        def __init__(self):
+            self.resets = 0
+
+        def reset(self):
+            self.resets += 1
+
+        def __call__(self, image, boxes):
+            return det.rotation
+
+    src = Source()
+    pipeline = HazardPipeline(detector=det, camera=CAM, rotation_source=src)
+    for k in range(5):
+        pipeline.process_image(IMAGE, 100.0 + k / 10.0)
+    assert pipeline._last_rotation is not None
+    pipeline.reset()
+    assert src.resets == 1 and pipeline._last_rotation is None
+    pipeline.process_image(IMAGE, 50.0)                # 시계 역행 → 자동 초기화도 정상 동작
+    assert src.resets >= 1
+
+
+def test_process_detections_accepts_camera_rotation():
+    from object_detected_info import CameraRotation
+
+    det = _walking_detector()
+    pipeline = HazardPipeline(camera=CAM)
+    for k in range(5):
+        dets = det(None)
+        pipeline.process_detections(dets, 100.0 + k / 10.0, 640, 480, camera_rotation=det.rotation)
+    assert pipeline.last_features[0].stabilized is True
+    assert isinstance(det.rotation, CameraRotation)

@@ -24,13 +24,16 @@ features.py — 트랙별 위험 지표 계산 (TTC, 거리, 방위각, 접근 �
     3) 경로 판정: '지금 통로 안인가' + '접촉 시점에 통로 안일까' + '통로로 들어오는 중인가'를 조합해
        in_path / leaving / entering / crossing / clear 중 하나로 정한다.
 
+    4) 걸음 흔들림: 카메라 각도(CameraRotation)가 있으면 관측 bbox 를 '걷는 방향'(GaitReference)에서 본
+       것으로 옮겨 계산한다. 없으면 관측 그대로 계산한다. 마지막에 판정을 시간 필터(PathFilter)로 안정화한다.
+
 좌표계: 카메라 기준 X 오른쪽(+), Z 앞쪽(+). bbox = [x1, y1, x2, y2] (원본 해상도 px).
 """
 from __future__ import annotations
 
 import math
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Deque, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .config import (
@@ -39,6 +42,8 @@ from .config import (
     ClassPrior,
     CorridorConfig,
     FeatureConfig,
+    GaitConfig,
+    PathFilterConfig,
     get_class_prior,
     normalize_class_name,
 )
@@ -56,11 +61,13 @@ from .geometry import (
     in_center_band,
     in_corridor,
     object_half_width_m,
+    rotate_bbox,
     size_range,
     tan_bearing,
     touching_borders,
 )
 from .regression import weighted_linear_fit
+from .stabilize import CameraRotation, GaitReference, PathFilter, ReferenceState
 
 # 회귀 가중치의 하한. 신뢰도가 아주 낮은 관측도 완전히 무시하지는 않는다.
 MIN_WEIGHT = 0.05
@@ -82,6 +89,7 @@ class Observation:
         confidence: 검출 신뢰도.
         class_id, class_name: 검출기가 준 클래스.
         borders: bbox 가 닿은 화면 경계 ("left", "top", "right", "bottom" 중 일부).
+        camera: 관측한 순간의 카메라 각도 (yaw, pitch, roll, rad). 모르면 None (흔들림 보정을 하지 않음).
     """
 
     t: float
@@ -91,6 +99,7 @@ class Observation:
     class_id: int
     class_name: str
     borders: Tuple[str, ...]
+    camera: Optional[Tuple[float, float, float]] = None
 
     @property
     def weight(self) -> float:
@@ -129,12 +138,14 @@ class LateralFit:
         tan_rate: d(tanφ)/dt [1/s]. 계산할 수 없으면 None.
         p_now: 지금의 p = tanφ / scale. 크기 정보가 없으면 None.
         slope_p: dp/dt. 크기 정보가 없으면 None.
+        slope_se: dp/dt 의 표준오차 (관측 2개면 None).
     """
 
     tan_now: float
     tan_rate: Optional[float] = None
     p_now: Optional[float] = None
     slope_p: Optional[float] = None
+    slope_se: Optional[float] = None
 
 
 @dataclass(frozen=True)
@@ -145,11 +156,13 @@ class PathDecision:
         path: "in_path" / "leaving" / "entering" / "crossing" / "clear".
         in_corridor: 지금 통로 안에 있는지.
         time_to_entry_s: 통로 밖에서 통로 쪽으로 움직일 때, 통로 경계에 닿기까지 남은 시간(s).
+        outside_margin_m: 물체가 통로 경계에서 바깥으로 벗어난 거리(m). 통로 안이면 0 이하, 거리를 모르면 None.
     """
 
     path: str
     in_corridor: bool
     time_to_entry_s: Optional[float] = None
+    outside_margin_m: Optional[float] = None
 
 
 @dataclass
@@ -186,11 +199,14 @@ class TrackFeatures:
         lateral_at_contact_m: 접촉 시점(TTC 후)의 예상 좌우 위치(m). TTC 가 horizon_s 이내일 때만.
         time_to_corridor_entry_s: 통로 경계까지 남은 시간(s). 통로 쪽으로 다가올 때만.
         in_corridor: 지금 통로 안에 있는지.
-        path: 경로 판정 (PathDecision 참고).
+        path: 경로 판정 (시간 필터를 거친 안정된 판정. PathDecision, stabilize.PathFilter 참고).
         motion: "approaching" / "receding" / "steady" / "unknown".
         lateral_motion: "left_to_right" / "right_to_left" / "none" / "unknown".
         exit_hint: lost 트랙이 어느 쪽으로 사라졌는지 ("exited_bottom" 등). tracked 면 None.
         flags: 품질 플래그 목록. UNRELIABLE_FLAGS 중 하나라도 있으면 reliable = False.
+        path_raw: 시간 필터 전, 이 프레임만 보고 낸 판정 (디버깅용).
+        stabilized: 걸음 흔들림을 뺀 기준 방향에서 계산했는지 (카메라 각도가 있을 때 True).
+        turn_rate_dps: 사용자 회전 속도(도/s). 카메라 각도가 없으면 None.
     """
 
     track_id: int
@@ -224,6 +240,9 @@ class TrackFeatures:
     lateral_motion: str
     exit_hint: Optional[str]
     flags: List[str] = field(default_factory=list)
+    path_raw: str = ""
+    stabilized: bool = False
+    turn_rate_dps: Optional[float] = None
 
     @property
     def reliable(self) -> bool:
@@ -231,8 +250,8 @@ class TrackFeatures:
 
         flags 에 UNRELIABLE_FLAGS(few_obs, scale_unavailable, small_bbox, poor_fit,
         no_distance, low_confidence) 중 하나라도 있으면 False.
-        truncated, bearing_biased, lateral_approx, distance_inconsistent 는 참고용 경고라서
-        reliable 에 영향을 주지 않는다.
+        truncated, bearing_biased, lateral_approx, distance_inconsistent, turning 은 참고용 경고라서
+        reliable 에 영향을 주지 않는다 (turning 은 entering / crossing / leaving 판정만 막는다).
         """
         return not (set(self.flags) & UNRELIABLE_FLAGS)
 
@@ -342,12 +361,21 @@ def fit_expansion(
     return ExpansionFit(eps=eps, ttc=ttc, r2=fit.r2, y_now=y_now, slope_y=fit.slope), flags
 
 
+def _usable_lateral(obs: Sequence[Observation], min_obs: int) -> Tuple[List[Observation], bool]:
+    """좌우로 잘리지 않은 관측만 고른다. 남은 수가 min_obs 보다 적으면 모두 쓰고, 잘린 것까지 썼는지를 같이 알린다."""
+    usable = [o for o in obs if not (_LEFT_RIGHT & set(o.borders))]
+    if len(usable) >= min_obs:
+        return usable, False
+    return list(obs), any(_LEFT_RIGHT & set(o.borders) for o in obs)
+
+
 def fit_lateral(
     cam: CameraModel,
     window: Sequence[Observation],
     expansion: ExpansionFit,
     dim: Optional[str],
     cfg: FeatureConfig,
+    speed_window: Optional[Sequence[Observation]] = None,
 ) -> Tuple[LateralFit, List[str]]:
     """지금의 방위각(tanφ)과 그 변화율을 구한다.
 
@@ -363,23 +391,25 @@ def fit_lateral(
     좌·우가 화면 경계에 잘린 관측은 bbox 중심이 실제 물체 중심과 달라서 가능한 한 뺀다.
     빼고 나서 min_obs 보다 적으면 어쩔 수 없이 모두 쓰고 "bearing_biased" 를 표시한다.
 
+    좌우 '속도'(p 의 기울기)는 걸음 흔들림에 예민해서, speed_window 를 주면 그 긴 창으로 기울기만 따로 구한다
+    (위치 p_now 는 window 를 그대로 쓴다). 기울기의 표준오차도 같이 구해 속도가 잡음보다 큰지 판단하는 데 쓴다.
+
     Args:
         cam: 카메라 모델 (cx, fx 사용).
         window: 최근 창의 관측들.
         expansion: fit_expansion 결과 (y_now, slope_y 사용).
         dim: 크기 치수. expansion 과 같은 값을 넘긴다.
         cfg: FeatureConfig (min_obs 사용).
+        speed_window: 기울기(좌우 속도)에만 쓸 관측들 (window 를 포함하고 더 길다). None 이면 window.
 
     Returns:
         (LateralFit, 추가할 품질 플래그 목록)
     """
     flags: List[str] = []
     last = window[-1]
-    usable = [o for o in window if not (_LEFT_RIGHT & set(o.borders))]
-    if len(usable) < cfg.min_obs:
-        usable = list(window)
-        if any(_LEFT_RIGHT & set(o.borders) for o in window):
-            flags.append("bearing_biased")
+    usable, biased = _usable_lateral(window, cfg.min_obs)
+    if biased:
+        flags.append("bearing_biased")
     ts = [o.t - last.t for o in usable]
     ws = [o.weight for o in usable]
     tans = [tan_bearing(cam, bbox_center_x(o.bbox)) for o in usable]
@@ -388,9 +418,18 @@ def fit_lateral(
     if y_now is not None and slope_y is not None and dim is not None:
         fit_p = weighted_linear_fit(ts, [tn / bbox_scale(o.bbox, dim) for tn, o in zip(tans, usable)], ws)
         if fit_p is not None:
-            p_now = fit_p.at(0.0)
-            tan_rate = (fit_p.slope * y_now - p_now * slope_y) / (y_now * y_now)
-            return LateralFit(p_now / y_now, tan_rate, p_now, fit_p.slope), flags
+            p_now, slope, slope_se = fit_p.at(0.0), fit_p.slope, fit_p.slope_se
+            if speed_window is not None and len(speed_window) > len(window):
+                long_usable, _ = _usable_lateral(speed_window, cfg.min_obs)
+                fit_s = weighted_linear_fit(
+                    [o.t - last.t for o in long_usable],
+                    [tan_bearing(cam, bbox_center_x(o.bbox)) / bbox_scale(o.bbox, dim) for o in long_usable],
+                    [o.weight for o in long_usable],
+                )
+                if fit_s is not None:
+                    slope, slope_se = fit_s.slope, fit_s.slope_se
+            tan_rate = (slope * y_now - p_now * slope_y) / (y_now * y_now)
+            return LateralFit(p_now / y_now, tan_rate, p_now, slope, slope_se), flags
 
     fit_b = weighted_linear_fit(ts, tans, ws)
     if fit_b is None:  # 관측 1개: 마지막 bbox 중심의 방위각만 쓴다
@@ -468,19 +507,27 @@ def classify_path(
     lateral_speed_mps: Optional[float],
     lateral_at_contact_m: Optional[float],
     ttc_s: Optional[float],
+    closing_speed_mps: Optional[float] = None,
+    speed_min_mps: float = 1e-3,
+    predictions_blocked: bool = False,
 ) -> PathDecision:
-    """물체와 사용자 진행 통로의 관계를 판정한다.
+    """물체와 사용자 진행 통로의 관계를 판정한다 (한 프레임만 보고, 이전 판정은 기억하지 않는다).
 
     통로 = 좌우 |X| ≤ (통로 반폭 + 물체 반폭), 앞쪽 D ≤ max_range_m.
 
     판정 순서
         지금 통로 안
-            ├ 접촉 시점에 통로 밖으로 나갈 것으로 예측 → "leaving"
+            ├ 접촉 시점에 통로 밖으로 나갈 것으로 예측(바깥으로 움직이는 중) → "leaving"
             └ 그 밖 → "in_path"
         지금 통로 밖
-            ├ 접촉 시점에 통로 안으로 예측 → "entering"   (지금은 옆에 있지만 충돌 코스)
-            ├ 통로 쪽으로 움직여 horizon_s 이내(그리고 TTC 이전)에 통로 경계에 닿음 → "crossing"
+            ├ 접촉 시점에 통로 안으로 예측 → "entering"
+            │   (옆에 있는 물체는 통로 쪽으로 speed_min_mps 보다 빠르게 움직여야 함)
+            ├ 통로 쪽으로 speed_min_mps 보다 빠르게 움직여 horizon_s 이내(TTC 이전)에 통로 경계에 닿고,
+            │   그때의 거리가 max_range_m 이내 → "crossing"  (거리 조건은 crossing_range_gate)
             └ 그 밖 → "clear"
+
+    예측에 기대는 판정(leaving, entering, crossing)은 predictions_blocked 면 내지 않는다.
+    관측이 너무 적거나 bbox 가 잘리거나 사용자가 빠르게 도는 중이면 호출하는 쪽에서 막는다.
 
     거리를 모르면 미터 단위 판정을 할 수 없으므로 화면 중앙 띠(±fallback_band_ratio × 화면 폭)에
     bbox 가 걸치면 "in_path", 아니면 "clear" 로 대신한다.
@@ -494,9 +541,12 @@ def classify_path(
         lateral_speed_mps: 좌우 속도.
         lateral_at_contact_m: 접촉 시점 좌우 위치 (TTC 가 horizon_s 이내일 때만 값이 있음).
         ttc_s: TTC.
+        closing_speed_mps: 접근 속도 (crossing 의 거리 조건에 사용, 모르면 0 으로 본다).
+        speed_min_mps: 예측 기반 판정에 필요한 최소 좌우 속도 (이보다 느린 '움직임'은 잡음으로 본다).
+        predictions_blocked: True 면 leaving / entering / crossing 을 내지 않는다.
 
     Returns:
-        PathDecision.
+        PathDecision (path 는 프레임마다 나온 원래 판정, 시간 필터 전).
     """
     x1, x2 = float(bbox[0]), float(bbox[2])
     if distance_m is None or lateral_m is None:
@@ -506,22 +556,33 @@ def classify_path(
     obj_half = object_half_width_m(cam, bbox_width(bbox), distance_m)
     eff_half = corridor.half_width_m + obj_half
     inside = in_corridor(lateral_m, distance_m, obj_half, corridor)
+    margin = abs(lateral_m) - eff_half
     in_contact = None if lateral_at_contact_m is None else abs(lateral_at_contact_m) <= eff_half
 
-    t_entry = None
-    if (not inside and abs(lateral_m) > eff_half and lateral_speed_mps is not None
-            and abs(lateral_speed_mps) > 1e-3 and lateral_m * lateral_speed_mps < 0):
-        t_entry = (abs(lateral_m) - eff_half) / abs(lateral_speed_mps)
+    speed = lateral_speed_mps
+    moving_in = speed is not None and abs(speed) > speed_min_mps and lateral_m * speed < 0   # 통로 쪽으로
+    moving_out = speed is not None and abs(speed) > speed_min_mps and lateral_m * speed > 0  # 통로 바깥쪽으로
 
+    t_entry = None
+    if not inside and abs(lateral_m) > eff_half and moving_in:
+        t_entry = (abs(lateral_m) - eff_half) / abs(speed)
+    crossing = (t_entry is not None and t_entry <= corridor.horizon_s and (ttc_s is None or t_entry <= ttc_s))
+    if crossing and corridor.crossing_range_gate:
+        # 통로에 닿을 때 물체가 max_range_m 안에 있어야 한다 (멀리서 가로지르는 물체는 넘어간다)
+        crossing = distance_m - max(closing_speed_mps or 0.0, 0.0) * t_entry <= corridor.max_range_m
+
+    predict = not predictions_blocked
+    # 통로 밖 옆에 있는 물체는 통로 쪽으로 움직여야 entering 이다. 통로 폭 안이지만 멀리 있는 정면 물체는 예외.
+    contact_ok = predict and in_contact and (abs(lateral_m) <= eff_half or moving_in)
     if inside:
-        path = "leaving" if in_contact is False else "in_path"
-    elif in_contact:
+        path = "leaving" if (predict and in_contact is False and moving_out) else "in_path"
+    elif contact_ok:
         path = "entering"
-    elif t_entry is not None and t_entry <= corridor.horizon_s and (ttc_s is None or t_entry <= ttc_s):
+    elif predict and crossing:
         path = "crossing"
     else:
         path = "clear"
-    return PathDecision(path, inside, t_entry)
+    return PathDecision(path, inside, t_entry, margin)
 
 
 def classify_motion(eps: Optional[float], approach_eps: float) -> str:
@@ -595,10 +656,13 @@ def _valid_bbox(bbox: Any) -> Optional[Tuple[float, float, float, float]]:
 class HazardFeatureExtractor:
     """track_id 별 관측 기록을 보관하고, 프레임마다 모든 트랙의 지표를 계산한다.
 
+    카메라 각도(CameraRotation)를 주면 걸음 흔들림을 뺀 기준 방향에서 계산하고, 주지 않으면 관측 그대로 계산한다.
+    판정은 시간 필터(PathFilter)를 거쳐 안정화된다.
+
     사용법:
         extractor = HazardFeatureExtractor(CameraModel(640, 480))
         for frame in stream:
-            features = extractor.update(frame_index, timestamp, detections_with_track_id)
+            features = extractor.update(frame_index, timestamp, detections_with_track_id, camera_rotation)
     """
 
     def __init__(
@@ -607,6 +671,8 @@ class HazardFeatureExtractor:
         corridor: Optional[CorridorConfig] = None,
         features: Optional[FeatureConfig] = None,
         class_priors: Optional[Dict[str, ClassPrior]] = None,
+        gait: Optional[GaitConfig] = None,
+        path_filter: Optional[PathFilterConfig] = None,
     ) -> None:
         """설정을 받아 빈 기록으로 시작한다.
 
@@ -616,28 +682,40 @@ class HazardFeatureExtractor:
             features: 특징 계산 설정. None 이면 기본값.
             class_priors: 클래스 사전정보 표. None 이면 config.CLASS_PRIORS.
                 키는 normalize_class_name 으로 표기를 통일해 저장한다.
+            gait: 걸음 흔들림을 뺀 기준 방향 추정 설정. None 이면 기본값. (카메라 각도가 있을 때만 쓴다)
+            path_filter: 판정 시간 필터 설정. None 이면 기본값.
         """
         self.camera = camera
         self.corridor = corridor or CorridorConfig()
         self.cfg = features or FeatureConfig()
         self._priors = None if class_priors is None else {
             normalize_class_name(k): v for k, v in class_priors.items()}
+        self._gait = GaitReference(gait)
+        filter_cfg = path_filter or PathFilterConfig()
+        self._filter: Optional[PathFilter] = PathFilter(filter_cfg) if filter_cfg.enabled else None
         self._history: Dict[int, Deque[Observation]] = {}
         self._first_seen: Dict[int, float] = {}
         self._last_timestamp: Optional[float] = None
+        # 프레임 번호 → (시각, 그 순간의 기준 방향). 카메라 각도가 있던 프레임만 들어 있다.
+        self._references: Dict[int, Tuple[float, ReferenceState]] = {}
 
     def reset(self) -> None:
         """모든 트랙 기록을 지운다 (새 스트림 시작, 추적기 초기화와 함께 호출)."""
         self._history.clear()
         self._first_seen.clear()
         self._last_timestamp = None
+        self._references.clear()
+        self._gait.reset()
+        if self._filter is not None:
+            self._filter.reset()
 
     @property
     def track_ids(self) -> List[int]:
         """현재 기록을 보관 중인 track_id 목록 (오름차순)."""
         return sorted(self._history)
 
-    def update(self, frame_index: int, timestamp: float, detections: Iterable[Any]) -> List[TrackFeatures]:
+    def update(self, frame_index: int, timestamp: float, detections: Iterable[Any],
+               camera_rotation: Optional[CameraRotation] = None) -> List[TrackFeatures]:
         """한 프레임의 검출을 기록하고, 계산 대상 트랙 전체의 지표를 돌려준다.
 
         Args:
@@ -647,6 +725,8 @@ class HazardFeatureExtractor:
             detections: 검출 목록. 각 원소는 dict 또는 속성 객체이며
                 track_id, class_id, class_name, confidence, bbox 를 가진다.
                 track_id 가 None 인 검출은 기록하지 않는다.
+            camera_rotation: 이 프레임의 카메라 각도. 있으면 걸음 흔들림을 빼고 계산한다.
+                None 이면 (흔들림 보정 없이) 관측 그대로 계산한다.
 
         Returns:
             TrackFeatures 목록 (track_id 오름차순). 포함 대상:
@@ -654,11 +734,19 @@ class HazardFeatureExtractor:
             - 안 보이지만 마지막 관측 후 lost_ttl_s 이내인 트랙 (status = "lost")
         """
         timestamp = float(timestamp)
+        frame_index = int(frame_index)
         if self._last_timestamp is not None and timestamp < self._last_timestamp:
             self.reset()
         self._last_timestamp = timestamp
 
-        seen = self._record(int(frame_index), timestamp, detections)
+        angles = None
+        if camera_rotation is not None:
+            # 각도를 새로 재지 못한 프레임(ok=False)은 이전 기준 방향을 이어 쓴다 (첫 프레임은 그 값에서 시작)
+            fresh = camera_rotation.ok or self._gait.started is False
+            state = self._gait.update(timestamp, camera_rotation) if fresh else self._gait.state
+            angles = camera_rotation.as_tuple()
+            self._references[frame_index] = (timestamp, state)
+        seen = self._record(frame_index, timestamp, detections, angles)
         self._prune(timestamp)
 
         results: List[TrackFeatures] = []
@@ -667,11 +755,14 @@ class HazardFeatureExtractor:
             seen_now = tid in seen
             if not seen_now and timestamp - history[-1].t > self.cfg.lost_ttl_s:
                 continue
-            results.append(self.compute_track(tid, history, int(frame_index), seen_now))
+            results.append(self.compute_track(tid, history, frame_index, seen_now, timestamp))
         return results
 
-    def _record(self, frame_index: int, timestamp: float, detections: Iterable[Any]) -> Set[int]:
+    def _record(self, frame_index: int, timestamp: float, detections: Iterable[Any],
+                angles: Optional[Tuple[float, float, float]] = None) -> Set[int]:
         """track_id 가 있는 검출을 트랙별 기록에 관측으로 추가한다.
+
+        angles 는 이 프레임의 카메라 각도 (yaw, pitch, roll) 로 관측마다 같이 저장한다.
 
         - 같은 프레임에 같은 track_id 가 여러 번 있으면 신뢰도가 가장 높은 것만 쓴다.
         - 같은 시각의 관측이 이미 있으면(같은 프레임을 다시 넣은 경우) 덧붙이지 않고 바꿔 넣는다.
@@ -701,6 +792,7 @@ class HazardFeatureExtractor:
                 class_id=int(_field(det, "class_id", -1)),
                 class_name=str(_field(det, "class_name", "")),
                 borders=touching_borders(bbox, cam.image_width, cam.image_height, margin),
+                camera=angles,
             )
             history = self._history.setdefault(tid, deque(maxlen=self.cfg.max_obs))
             if history and history[-1].t >= timestamp:
@@ -715,33 +807,46 @@ class HazardFeatureExtractor:
         for tid in expired:
             del self._history[tid]
             self._first_seen.pop(tid, None)
+        if self._filter is not None and expired:
+            self._filter.forget(self._history.keys())
+        # 기준 방향은 관측 창(좌우 속도 창)보다 오래 된 것을 지운다. 여유로 1초 더 둔다.
+        limit = timestamp - max(self.cfg.lateral_speed_window_s, self.cfg.window_s, self.cfg.lost_ttl_s) - 1.0
+        for idx in [i for i, (t, _) in self._references.items() if t < limit]:
+            del self._references[idx]
 
     def compute_track(
-        self, track_id: int, history: Sequence[Observation], frame_index: int, seen_now: bool
+        self, track_id: int, history: Sequence[Observation], frame_index: int, seen_now: bool,
+        timestamp: Optional[float] = None,
     ) -> TrackFeatures:
         """트랙 하나의 지표를 모두 계산한다.
 
         계산 순서
-            1. 최근 window_s 초의 관측만 고른다 (창).
+            0. 카메라 각도가 있으면 모든 관측을 '지금의 기준 방향'에서 본 bbox 로 옮긴다 (걸음 흔들림 제거)
+            1. 최근 window_s 초의 관측만 고른다 (창). 좌우 속도만 lateral_speed_window_s 초 창을 쓴다
             2. 클래스 투표 → 사전정보(실제 높이, 범주, 지면 접지 여부)
             3. 크기 치수 선택 → y = 1/scale 회귀 → 확장률 ε, TTC
             4. p = tanφ / scale 회귀 → 지금 방위각, 방위각 변화율
             5. 지면 기하 + 물체 크기 → 지금 거리
             6. 거리 × 영상 변화율 → 접근 속도, 좌우 속도, 접촉 시점 좌우 위치
-            7. 경로 판정, 움직임 분류, 사라진 방향, 품질 플래그
+            7. 경로 판정 (품질이 나쁘거나 사용자가 빠르게 도는 중이면 예측 판정을 막음) → 시간 필터
+               → 움직임 분류, 사라진 방향, 품질 플래그
 
         Args:
             track_id: 트랙 ID.
             history: 이 트랙의 관측 기록 (시간순).
             frame_index: 현재 프레임 번호 (frames_since_seen 계산용).
             seen_now: 이번 프레임에 관측되었는지.
+            timestamp: 이번 프레임 시각 (판정 시간 필터에 사용). None 이면 마지막 관측 시각.
 
         Returns:
             TrackFeatures.
         """
         cfg, cam = self.cfg, self.camera
-        last = history[-1]
-        window = window_observations(history, cfg.window_s)
+        raw_last = history[-1]
+        reference = self._reference_for(raw_last.frame_index)
+        view = self._stabilized_view(history, reference)
+        last = view[-1]
+        window = window_observations(view, cfg.window_s)
         flags: List[str] = []
 
         class_id, class_name = vote_class(window)
@@ -758,8 +863,9 @@ class HazardFeatureExtractor:
         expansion, new_flags = fit_expansion(window, dim, cfg)
         flags += new_flags
 
-        # 4. 방위각
-        lateral, new_flags = fit_lateral(cam, window, expansion, dim, cfg)
+        # 4. 방위각 (속도는 더 긴 창)
+        lateral, new_flags = fit_lateral(cam, window, expansion, dim, cfg,
+                                         self._lateral_speed_window(view, window, dim))
         flags += new_flags
 
         # 5. 거리
@@ -772,7 +878,7 @@ class HazardFeatureExtractor:
 
         # 6. 미터 단위 운동량: 거리 하나로 스케일만 정하고 나머지는 영상 변화율로 계산
         eps, ttc = expansion.eps, expansion.ttc
-        lateral_m = closing = lat_speed = lat_contact = None
+        lateral_m = closing = lat_speed = lat_contact = lat_speed_se = None
         if dist is not None:
             lateral_m = dist * lateral.tan_now
             if eps is not None:
@@ -780,16 +886,33 @@ class HazardFeatureExtractor:
             if lateral.p_now is not None and expansion.y_now is not None:
                 k = dist / expansion.y_now          # p → X 변환 계수 (X = p · k)
                 lat_speed = lateral.slope_p * k
+                if lateral.slope_se is not None:
+                    lat_speed_se = lateral.slope_se * k
                 if ttc is not None and ttc <= self.corridor.horizon_s:
                     lat_contact = (lateral.p_now + lateral.slope_p * ttc) * k
             elif lateral.tan_rate is not None:
                 lat_speed = dist * lateral.tan_rate  # 근사: 거리 변화 무시
 
         # 7. 경로 판정 / 분류 / 품질
-        decision = classify_path(cam, self.corridor, last.bbox, dist, lateral_m, lat_speed, lat_contact, ttc)
         mean_conf = sum(o.confidence for o in window) / len(window)
         if mean_conf < cfg.low_confidence:
             flags.append("low_confidence")
+        turn_rate = None if reference is None else reference.turn_rate_dps
+        if cfg.turn_gate_dps > 0 and turn_rate is not None and abs(turn_rate) > cfg.turn_gate_dps:
+            flags.append("turning")
+        speed_min = max(1e-3, cfg.lateral_speed_eps)
+        if cfg.lateral_speed_z > 0 and lat_speed_se is not None:
+            speed_min = max(speed_min, cfg.lateral_speed_z * lat_speed_se)
+        decision = classify_path(
+            cam, self.corridor, last.bbox, dist, lateral_m, lat_speed, lat_contact, ttc, closing,
+            speed_min_mps=speed_min, predictions_blocked=bool(set(flags) & set(cfg.path_block_flags)))
+        path = decision.path
+        if self._filter is not None:
+            if seen_now:
+                path = self._filter.update(track_id, raw_last.t if timestamp is None else timestamp,
+                                           decision.path, decision.outside_margin_m)
+            else:
+                path = self._filter.get(track_id) or path
         bearing_rate = None
         if lateral.tan_rate is not None:  # dφ/dt = d(tanφ)/dt · cos²φ
             bearing_rate = math.degrees(lateral.tan_rate / (1.0 + lateral.tan_now ** 2))
@@ -800,12 +923,12 @@ class HazardFeatureExtractor:
             class_name=class_name,
             category=prior.category,
             status="tracked" if seen_now else "lost",
-            frames_since_seen=frame_index - last.frame_index,
-            age_s=last.t - self._first_seen.get(track_id, last.t),
+            frames_since_seen=frame_index - raw_last.frame_index,
+            age_s=raw_last.t - self._first_seen.get(track_id, raw_last.t),
             n_obs=len(window),
             window_s=last.t - window[0].t,
             confidence_mean=mean_conf,
-            bbox=last.bbox,
+            bbox=raw_last.bbox,
             bearing_deg=bearing_deg(lateral.tan_now),
             bearing_rate_deg_s=bearing_rate,
             distance_m=dist,
@@ -821,9 +944,50 @@ class HazardFeatureExtractor:
             lateral_at_contact_m=lat_contact,
             time_to_corridor_entry_s=decision.time_to_entry_s,
             in_corridor=decision.in_corridor,
-            path=decision.path,
+            path=path,
             motion=classify_motion(eps, cfg.approach_eps),
             lateral_motion=classify_lateral_motion(lat_speed, cfg.lateral_speed_eps),
-            exit_hint=None if seen_now else exit_hint_from_borders(last.borders),
+            exit_hint=None if seen_now else exit_hint_from_borders(raw_last.borders),
             flags=flags,
+            path_raw=decision.path,
+            stabilized=reference is not None and all(o.camera is not None for o in window),
+            turn_rate_dps=turn_rate,
         )
+
+    # ------------------------------------------------------------------ 흔들림 보정
+    def _reference_for(self, frame_index: int) -> Optional[ReferenceState]:
+        """그 프레임의 걷는 방향(기준 각도). 카메라 각도가 없던 프레임이면 None."""
+        entry = self._references.get(frame_index)
+        return None if entry is None else entry[1]
+
+    def _stabilized_view(self, history: Sequence[Observation],
+                         reference: Optional[ReferenceState]) -> List[Observation]:
+        """관측들을 기준 방향에서 본 bbox 로 옮긴 사본을 만든다. 카메라 각도를 모르는 관측이 있으면 그대로 돌려준다.
+
+        카메라 각도는 트랙마다 같은 기준점(스트림 시작)에서 잰 값이라, 관측 시점과 기준 방향의 각도 차이만큼
+        bbox 를 옮기면 걸음 흔들림과 회전이 빠진다.
+        """
+        if reference is None:
+            return list(history)
+        # 지표는 최근 window_s(좌우 속도는 lateral_speed_window_s) 안의 관측만 쓴다. 더 오래된 관측은 옮기지 않는다.
+        span = max(self.cfg.window_s, self.cfg.lateral_speed_window_s) + 1e-6
+        recent = window_observations(history, span)
+        if any(o.camera is None for o in recent):
+            return recent
+        yaw, pitch, roll = reference.angles()
+        return [replace(o, bbox=rotate_bbox(self.camera, o.bbox, o.camera[0] - yaw, o.camera[1] - pitch,
+                                            o.camera[2] - roll)) for o in recent]
+
+    def _lateral_speed_window(self, view: Sequence[Observation], window: Sequence[Observation],
+                              dim: Optional[str]) -> Optional[List[Observation]]:
+        """좌우 속도(기울기)에만 쓸 더 긴 관측 창을 만든다. 더 길지 않으면 None.
+
+        창 앞쪽(더 오래된 부분)에서는 크기 치수가 잘린 관측을 뺀다 (창 안의 관측은 그대로 둔다).
+        """
+        if self.cfg.lateral_speed_window_s <= self.cfg.window_s + 1e-9:
+            return None
+        long_window = window_observations(view, self.cfg.lateral_speed_window_s)
+        bad = _TOP_BOTTOM if dim == "height" else _LEFT_RIGHT
+        older = [o for o in long_window if o.t < window[0].t - 1e-9 and not (bad & set(o.borders))]
+        return older + list(window) if older else None
+

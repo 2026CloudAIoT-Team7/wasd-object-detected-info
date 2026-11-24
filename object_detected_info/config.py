@@ -5,7 +5,9 @@ config.py — 영상 인식 파트 전체에서 쓰는 설정값과 클래스 �
 
 - CameraModel     : 카메라 내부 파라미터(fx, fy, cx, cy)와 장착 상태(높이, 숙인 각도)
 - CorridorConfig  : 사용자 진행 통로(정면 경로)의 크기와 예측 시간
-- FeatureConfig   : 트랙 특징(TTC 등) 계산 창 길이, 임계값, 신뢰 판단 기준
+- FeatureConfig   : 트랙 특징(TTC 등) 계산 창 길이, 임계값, 신뢰 판단 기준, 예측 판정을 막는 조건
+- GaitConfig      : 걸음 흔들림을 뺀 '걷는 방향' 추정(칼만 필터)
+- PathFilterConfig: 판정이 깜빡이지 않도록 하는 시간 필터
 - TrackerConfig   : ByteTrack 방식 추적기의 임계값
 - DetectorConfig  : YOLO 검출기 설정
 - OutputConfig    : 출력 형식(frames 창 길이, 이미지 포함 방식, 출력할 검출 기준)
@@ -14,7 +16,7 @@ config.py — 영상 인식 파트 전체에서 쓰는 설정값과 클래스 �
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, Optional, Tuple
 
 
@@ -106,12 +108,16 @@ class CorridorConfig:
         max_range_m: 이보다 먼 물체는 '지금 통로 안'으로 보지 않는다.
         horizon_s: 경로 예측 시간 지평(s). TTC 가 이보다 길면 접촉 시점 위치를 예측하지 않는다.
         fallback_band_ratio: 거리를 모를 때 화면 중앙 ±(비율 × 화면 폭)을 통로로 간주한다.
+        crossing_range_gate: True 면 crossing 은 '통로에 닿을 때의 거리'가 max_range_m 이내일 때만 낸다.
+            먼 물체는 카메라 흔들림 때문에 생기는 가짜 좌우 속도가 거리에 비례해 커져서,
+            거리 제한이 없으면 crossing 이 쏟아진다.
     """
 
     half_width_m: float = 0.6
     max_range_m: float = 8.0
     horizon_s: float = 4.0
     fallback_band_ratio: float = 0.25
+    crossing_range_gate: bool = True
 
 
 # reliable=False 로 만드는 품질 플래그 (features.TrackFeatures.reliable 에서 사용)
@@ -137,7 +143,8 @@ class FeatureConfig:
         min_scale_px: bbox 높이(또는 너비)가 이보다 작으면 TTC 를 계산하지 않는다.
         approach_eps: 확장률 ε 가 이 값을 넘어야 '접근 중'으로 보고 TTC = 1/ε 를 낸다.
             0.05 /s 는 TTC 20 s 에 해당한다.
-        lateral_speed_eps: 좌우 속도(m/s)가 이 값을 넘으면 횡단 중으로 표시한다.
+        lateral_speed_eps: 좌우 속도(m/s)가 이 값을 넘으면 횡단 중으로 표시하고,
+            crossing / entering / leaving 판정에도 이보다 빠른 좌우 속도가 필요하다 (가짜 속도 막기).
         lost_ttl_s: 사라진 트랙을 lost 상태로 계속 계산하는 시간(s).
         history_ttl_s: 마지막 관측 이후 이 시간이 지나면 트랙 기록을 지운다.
         ground_angle_sigma_deg: 걸을 때 카메라 기울기가 흔들리는 정도(도).
@@ -146,6 +153,12 @@ class FeatureConfig:
         reliable_min_obs: 이보다 관측이 적으면 few_obs (reliable=False).
         poor_fit_r2: 1/h 회귀의 R² 가 이보다 낮으면 poor_fit (관측 3개 이상일 때만 판단).
         low_confidence: 평균 신뢰도가 이보다 낮으면 low_confidence.
+        lateral_speed_window_s: 좌우 '속도'(p 의 기울기)를 구하는 회귀 창(s). 위치(p 의 지금 값)와 TTC 는 window_s.
+            속도는 걸음 흔들림(약 1초 주기)에 예민해서 더 긴 창을 쓴다.
+        lateral_speed_z: crossing / entering / leaving 은 좌우 속도가 표준오차의 이 배수보다 커야 한다.
+        path_block_flags: 이 플래그가 하나라도 있으면 예측에 기대는 판정(entering, crossing, leaving)을 내지 않는다.
+        turn_gate_dps: 사용자가 이보다 빠르게(도/s) 방향을 바꾸는 동안에는 "turning" 플래그를 달아
+            예측에 기대는 판정을 막는다 (카메라 회전 정보가 있을 때만). 0 이면 쓰지 않는다.
     """
 
     window_s: float = 1.0
@@ -162,6 +175,64 @@ class FeatureConfig:
     reliable_min_obs: int = 3
     poor_fit_r2: float = 0.5
     low_confidence: float = 0.4
+    lateral_speed_window_s: float = 1.5
+    lateral_speed_z: float = 2.0
+    path_block_flags: Tuple[str, ...] = (
+        "few_obs", "small_bbox", "scale_unavailable", "no_distance", "low_confidence", "bearing_biased", "turning")
+    turn_gate_dps: float = 15.0
+
+
+@dataclass
+class GaitConfig:
+    """걸음 흔들림을 뺀 '지금 걷는 방향' 추정 설정 (stabilize.GaitReference, 카메라 회전 정보가 있을 때만 사용).
+
+    카메라 각도 = 걷는 방향(느린 회전 포함) + 걸음 진동 으로 보고, 걸음 주기 여러 개를 동시에 추정하는 칼만 필터 뱅크다.
+    최근 1초 평균을 방향으로 쓰는 방식은 회전할 때 0.5~0.9초 늦는데, 이 방식은 회전 중 오차가 약 1/5 이다.
+
+    Attributes:
+        stride_hz: 걸음 주기 후보(Hz, 두 걸음 한 세트). 실제 주기와 맞는 후보에 가중치가 실린다.
+        rate_noise_dps: 방향 변화율(회전 속도)이 바뀔 수 있는 정도. 클수록 회전에 빨리 반응하고 흔들림이 더 샌다.
+        sway_noise_deg: 걸음 진동의 크기가 바뀔 수 있는 정도(도).
+        rate_tau_s: 회전 속도가 0 으로 돌아오는 시간 상수(s).
+        measurement_noise_deg: 카메라 각도 측정 잡음(도).
+        forget_s: 주기 후보의 적합도를 잊는 시간(s).
+        max_gap_s: 이보다 오래 카메라 각도가 들어오지 않으면 처음부터 다시 추정한다.
+    """
+
+    stride_hz: Tuple[float, ...] = (0.55, 0.65, 0.75, 0.85, 0.95, 1.05, 1.15)
+    rate_noise_dps: float = 20.0
+    sway_noise_deg: float = 2.0
+    rate_tau_s: float = 1.5
+    measurement_noise_deg: float = 0.3
+    forget_s: float = 3.0
+    max_gap_s: float = 1.0
+
+
+@dataclass
+class PathFilterConfig:
+    """판정 시간 필터 설정 (stabilize.PathFilter).
+
+    위험한 판정일수록 빨리 켜고 천천히 끈다. 위험 순서: in_path > entering > crossing > leaving > clear.
+
+    Attributes:
+        enabled: False 면 프레임마다 계산한 판정을 그대로 낸다.
+        confirm_s: 판정별 켜짐 시간 창(s). 이 시간 동안 확인 비율(confirm_ratio)과 최소 횟수(confirm_min)를
+            채워야 켜진다 (지금 프레임도 해당 위험 이상이어야 한다).
+        confirm_ratio: 켜짐 창 안에서 해당 위험 이상이어야 하는 프레임 비율.
+        confirm_min: 켜짐 창 안에서 해당 위험 이상이어야 하는 최소 프레임 수.
+        hold_s: 위험이 사라진 뒤 판정을 유지하는 시간(s).
+        release_fast_s: 물체가 통로에서 확실히(release_margin_m 이상) 벗어났을 때의 유지 시간(s).
+        release_margin_m: '확실히 벗어남'으로 보는 통로 경계 바깥 여유(m).
+    """
+
+    enabled: bool = True
+    confirm_s: Dict[str, float] = field(default_factory=lambda: {
+        "in_path": 0.1, "entering": 0.2, "crossing": 0.3, "leaving": 0.2})
+    confirm_ratio: float = 0.6
+    confirm_min: int = 2
+    hold_s: float = 0.4
+    release_fast_s: float = 0.2
+    release_margin_m: float = 0.5
 
 
 # ---------------------------------------------------------------------------

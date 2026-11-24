@@ -24,11 +24,14 @@ ID 는 확정될 때 1, 2, 3 … 순서로 부여하므로 오검출 후보 때�
 from __future__ import annotations
 
 import itertools
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from .config import TrackerConfig
+
+# (이전 프레임 화면의 점) → (카메라 회전만으로 옮겨질 현재 프레임 화면의 점). pipeline 이 만들어 넘긴다.
+CameraWarp = Callable[[float, float], Tuple[float, float]]
 
 try:  # scipy 가 있으면 최적 할당(헝가리안), 없으면 탐욕 할당으로 대체
     from scipy.optimize import linear_sum_assignment as _scipy_lsa
@@ -234,6 +237,18 @@ class Track:
             mean[7] = 0.0
         self.mean, self.cov = kf.predict(mean, self.cov)
 
+    def move(self, warp: CameraWarp) -> None:
+        """예측한 박스 중심을 카메라 회전만큼 옮긴다 (이번 프레임에 물체가 보일 위치에 맞춘다).
+
+        흔들리는 카메라에서는 정지한 물체도 화면에서 크게 움직인다. 칼만 예측 위치에 그만큼을 더해 주면
+        검출과 트랙을 겹치는 영역(IoU)으로 연결할 때 흔들림 때문에 끊기는 일이 줄어든다
+        (BoT-SORT 의 전역 움직임 보정과 같은 생각).
+        """
+        if self.mean is None:
+            return
+        self.mean = self.mean.copy()
+        self.mean[0], self.mean[1] = warp(float(self.mean[0]), float(self.mean[1]))
+
     def activate(self, kf: KalmanFilterXYAH, frame_id: int) -> None:
         """새 후보 트랙으로 시작한다. 스트림 첫 프레임이면 바로 확정한다."""
         self.mean, self.cov = kf.initiate(self._xyah)
@@ -347,13 +362,15 @@ class ByteTracker:
                 [t for i, t in enumerate(lost) if i not in drop_b])
 
     def update(self, boxes: Sequence[Sequence[float]], scores: Sequence[float],
-               class_ids: Sequence[int]) -> List[Optional[int]]:
+               class_ids: Sequence[int], camera_warp: Optional[CameraWarp] = None) -> List[Optional[int]]:
         """한 프레임의 검출을 받아 트랙을 갱신하고, 각 검출에 붙일 track_id 를 돌려준다.
 
         Args:
             boxes: (N, 4) 검출 bbox [x1, y1, x2, y2] (원본 해상도 px).
             scores: (N,) 검출 신뢰도.
             class_ids: (N,) 클래스 번호.
+            camera_warp: 지난 프레임 이후 카메라 회전으로 화면 점이 옮겨지는 함수. 있으면 기존 트랙의 예측 위치를
+                그만큼 옮겨 흔들림 때문에 연결이 끊기는 것을 줄인다 (None 이면 옮기지 않음).
 
         Returns:
             길이 N 의 목록. i 번째 값은 i 번째 검출의 track_id, 확정된 트랙과 연결되지 않았으면 None.
@@ -386,6 +403,9 @@ class ByteTracker:
         pool = _joint(confirmed, self.lost)
         for t in pool:
             t.predict(self.kf)
+        if camera_warp is not None:
+            for t in pool + unconfirmed:
+                t.move(camera_warp)
         matches, u_pool, u_high = linear_assignment(self._iou_cost(pool, high, cfg.fuse_score), cfg.match_thresh)
         for ip, ih in matches:
             track, det = pool[ip], high[ih]

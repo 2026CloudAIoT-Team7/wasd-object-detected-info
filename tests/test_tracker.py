@@ -123,3 +123,29 @@ def test_kalman_filter_learns_constant_velocity():
     mean, _ = kf.predict(mean, cov)
     assert mean[0] == pytest.approx(100.0 + 8.0 * 15, abs=1.0)
     assert mean[4] == pytest.approx(8.0, abs=0.5)
+
+
+# ------------------------------------------------------------------ 카메라 흔들림 보정
+def test_camera_warp_keeps_track_through_large_shift():
+    """화면이 한 번에 70px 움직여도(빠른 회전) 카메라 이동량을 알려 주면 같은 ID 로 이어진다."""
+    def run(with_warp):
+        tr = ByteTracker(TrackerConfig(frame_rate=10))
+        ids = []
+        for k in range(6):
+            shift = 0 if k == 0 else 70 * k        # 프레임마다 오른쪽으로 70px 씩 카메라가 돎
+            box = [100 + shift, 100, 160 + shift, 260]
+            warp = (lambda u, v: (u + 70, v)) if (with_warp and k > 0) else None   # 이동량을 추적기에 알린다
+            ids.append(tr.update([box], [0.9], [0], warp)[0])
+        return ids
+    assert len(set(run(True))) == 1                      # 보정하면 ID 가 유지된다
+    assert len(set(run(False))) > 1                      # 보정하지 않으면 겹침이 없어 ID 가 바뀐다
+
+
+def test_camera_warp_default_is_noop():
+    """camera_warp 를 주지 않으면 기존 동작과 같다."""
+    a, b = ByteTracker(), ByteTracker()
+    boxes = [[10, 10, 50, 90], [200, 20, 260, 120]]
+    for _ in range(4):
+        ra = a.update(boxes, [0.9, 0.8], [0, 2])
+        rb = b.update(boxes, [0.9, 0.8], [0, 2], None)
+        assert ra == rb

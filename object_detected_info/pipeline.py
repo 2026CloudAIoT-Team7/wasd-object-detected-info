@@ -17,6 +17,7 @@ pipeline.py — 영상 인식 파트 전체 흐름을 한 객체로 묶는다.
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from .config import (
@@ -24,7 +25,9 @@ from .config import (
     ClassPrior,
     CorridorConfig,
     FeatureConfig,
+    GaitConfig,
     OutputConfig,
+    PathFilterConfig,
     TrackerConfig,
 )
 from .detector import ClassNames, as_detections, to_tracker_inputs
@@ -37,12 +40,15 @@ from .output import (
     select_output_tracks,
     track_record,
 )
-from .tracker import ByteTracker
+from .stabilize import CameraRotation
+from .tracker import ByteTracker, CameraWarp
 
 logger = logging.getLogger(__name__)
 
 # 검출기: 이미지 한 장을 받아 검출 목록(Detection 목록, dict 목록, (N, 6) 배열 중 하나)을 돌려주는 함수
 Detector = Callable[[Any], Any]
+# 카메라 각도 출처: (이미지, 물체 bbox 목록) → CameraRotation. motion.VisualRotationEstimator 나 IMU 를 감싼 함수.
+RotationSource = Callable[[Any, List[Any]], CameraRotation]
 
 
 class HazardPipeline:
@@ -67,6 +73,9 @@ class HazardPipeline:
         output: Optional[OutputConfig] = None,
         class_priors: Optional[Dict[str, ClassPrior]] = None,
         class_names: Optional[ClassNames] = None,
+        rotation_source: Optional[RotationSource] = None,
+        gait: Optional[GaitConfig] = None,
+        path_filter: Optional[PathFilterConfig] = None,
     ) -> None:
         """구성 요소를 만든다. 카메라 모델과 특징 추출기는 첫 프레임의 해상도를 보고 만든다.
 
@@ -80,6 +89,10 @@ class HazardPipeline:
             output: 출력 형식 설정.
             class_priors: 클래스 사전정보 표 (None 이면 config.CLASS_PRIORS).
             class_names: 검출 입력이 (N, 6) 배열일 때 class_id → 이름 표 (None 이면 COCO 80 클래스).
+            rotation_source: 카메라 흔들림을 빼기 위한 각도 출처 (image, boxes) → CameraRotation.
+                None 이면 흔들림 보정 없이 계산한다 (IMU 나 motion.VisualRotationEstimator 를 넣는다).
+            gait: 걷는 방향 추정 설정 (rotation_source 가 있을 때만 쓰임).
+            path_filter: 판정 시간 필터 설정.
         """
         self.detector = detector
         self.camera_template = camera
@@ -88,6 +101,10 @@ class HazardPipeline:
         self.output_config = output or OutputConfig()
         self.class_priors = class_priors
         self.class_names = class_names
+        self.rotation_source = rotation_source
+        self.gait_config = gait
+        self.path_filter_config = path_filter
+        self._last_rotation: Optional[CameraRotation] = None
         self.tracker = ByteTracker(tracker)
         self.window = FrameWindow(self.output_config.window_frames, self.output_config.keep_images)
         self.camera: Optional[CameraModel] = None
@@ -107,6 +124,9 @@ class HazardPipeline:
         self.tracker.reset()
         if self.extractor is not None:
             self.extractor.reset()
+        if self.rotation_source is not None and hasattr(self.rotation_source, "reset"):
+            self.rotation_source.reset()
+        self._last_rotation = None
         self.window.clear()
         self.last_features = []
         self._last_timestamp = None
@@ -130,10 +150,33 @@ class HazardPipeline:
         else:
             camera = template.resized(*size)
         self.camera = camera
-        self.extractor = HazardFeatureExtractor(camera, self.corridor_config, self.feature_config, self.class_priors)
+        self.extractor = HazardFeatureExtractor(camera, self.corridor_config, self.feature_config, self.class_priors,
+                                                gait=self.gait_config, path_filter=self.path_filter_config)
         if size_changed:
             logger.warning("image size changed to %dx%d; tracker state reset", *size)
             self.reset(restart_frame_index=False)
+
+    def _camera_warp(self, rotation: Optional[CameraRotation]) -> Optional[CameraWarp]:
+        """지난 프레임 이후의 카메라 회전만으로 화면 점이 옮겨지는 함수를 만든다 (추적기 흔들림 보정용).
+
+        지난 프레임이나 이번 프레임의 카메라 각도를 모르면 None (옮기지 않음).
+        """
+        prev, cam = self._last_rotation, self.camera
+        if rotation is None or prev is None or cam is None:
+            return None
+        d_yaw, d_pitch, d_roll = rotation.yaw - prev.yaw, rotation.pitch - prev.pitch, rotation.roll - prev.roll
+        if not (d_yaw or d_pitch or d_roll):
+            return None
+        fx, fy, cx, cy = cam.fx, cam.fy, cam.cx, cam.cy
+        c, s = math.cos(d_roll), math.sin(d_roll)
+
+        def warp(u: float, v: float) -> Tuple[float, float]:
+            """이전 프레임의 점 (u, v) 가 카메라 회전 때문에 이번 프레임에서 놓일 위치."""
+            x, y = u - cx, v - cy
+            x, y = c * x - s * y, s * x + c * y                                  # 영상 내용이 화면에서 도는 만큼
+            return (cx + fx * math.tan(math.atan(x / fx) - d_yaw),
+                    cy + fy * math.tan(math.atan(y / fy) - d_pitch))
+        return warp
 
     def _image_size(self) -> Tuple[int, int]:
         """마지막으로 처리한 해상도 (아직 없으면 (0, 0)). 실패 출력에 쓴다."""
@@ -168,7 +211,15 @@ class HazardPipeline:
         except Exception:  # 한 프레임 오류로 전체 루프가 멈추지 않게 로그만 남긴다
             logger.exception("detector failed")
             return failure_output(width, height)
-        return self.process_detections(raw, timestamp, width, height, image=image, frame_index=frame_index)
+        rotation = None
+        if self.rotation_source is not None:
+            try:
+                boxes = [d.bbox for d in as_detections(raw, self.class_names) if d.confidence >= 0.25]
+                rotation = self.rotation_source(image, boxes)
+            except Exception:  # 각도 추정 실패가 판정 전체를 멈추지 않게 흔들림 보정만 생략한다
+                logger.exception("rotation source failed")
+        return self.process_detections(raw, timestamp, width, height, image=image, frame_index=frame_index,
+                                       camera_rotation=rotation)
 
     def process_detections(
         self,
@@ -179,6 +230,7 @@ class HazardPipeline:
         image: Any = None,
         frame_index: Optional[int] = None,
         run_tracker: bool = True,
+        camera_rotation: Optional[CameraRotation] = None,
     ) -> Dict[str, Any]:
         """한 프레임의 검출 결과를 받아 추적·지표 계산·출력 형식 만들기를 한다.
 
@@ -200,6 +252,7 @@ class HazardPipeline:
             image: 출력 frames 에 넣을 원본 이미지 (없으면 None).
             frame_index: 프레임 번호. None 이면 내부 카운터.
             run_tracker: 추적기를 돌릴지.
+            camera_rotation: 이 프레임의 카메라 각도 (rotation_source 를 쓰지 않고 직접 줄 때, 예: 폰 IMU).
 
         Returns:
             출력 dict (output 모듈 설명 참고).
@@ -210,6 +263,8 @@ class HazardPipeline:
             logger.warning("timestamp went backwards (%.3f < %.3f); tracker state reset",
                            timestamp, self._last_timestamp)
             self.reset(restart_frame_index=False)
+        warp = self._camera_warp(camera_rotation)
+        self._last_rotation = camera_rotation if camera_rotation is not None else self._last_rotation
         self._last_timestamp = timestamp
         if frame_index is None:
             frame_index = self._next_frame_index
@@ -219,10 +274,10 @@ class HazardPipeline:
         dets = as_detections(detections, self.class_names)
         if run_tracker:
             boxes, scores, class_ids = to_tracker_inputs(dets)
-            for det, tid in zip(dets, self.tracker.update(boxes, scores, class_ids)):
+            for det, tid in zip(dets, self.tracker.update(boxes, scores, class_ids, warp)):
                 det.track_id = tid
 
-        features = self.extractor.update(frame_index, timestamp, dets)
+        features = self.extractor.update(frame_index, timestamp, dets, camera_rotation)
         self.last_features = features
 
         min_conf = self.output_config.min_untracked_conf

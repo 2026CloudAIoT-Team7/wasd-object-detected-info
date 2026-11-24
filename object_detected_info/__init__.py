@@ -21,7 +21,9 @@ from .config import (
     CorridorConfig,
     DetectorConfig,
     FeatureConfig,
+    GaitConfig,
     OutputConfig,
+    PathFilterConfig,
     TrackerConfig,
 )
 from .detector import (
@@ -36,7 +38,16 @@ from .detector import (
 from .features import HazardFeatureExtractor, TrackFeatures
 from .output import TRACK_FIELDS, build_output, failure_output, to_jsonable, track_record
 from .pipeline import HazardPipeline
+from .stabilize import CameraRotation, GaitReference, PathFilter, ReferenceState
 from .tracker import ByteTracker
+
+
+def __getattr__(name: str):  # opencv 가 필요한 VisualRotationEstimator 는 쓸 때만 불러온다 (PEP 562)
+    if name == "VisualRotationEstimator":
+        from .motion import VisualRotationEstimator
+
+        return VisualRotationEstimator
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __version__ = "0.1.0"
 
@@ -47,14 +58,20 @@ __all__ = [
     "UNRELIABLE_FLAGS",
     "ByteTracker",
     "CameraModel",
+    "CameraRotation",
     "ClassPrior",
     "CorridorConfig",
     "Detection",
     "DetectorConfig",
     "FeatureConfig",
+    "GaitConfig",
+    "GaitReference",
     "HazardFeatureExtractor",
     "HazardPipeline",
     "OutputConfig",
+    "PathFilter",
+    "PathFilterConfig",
+    "ReferenceState",
     "TrackFeatures",
     "TrackerConfig",
     "UltralyticsDetector",
