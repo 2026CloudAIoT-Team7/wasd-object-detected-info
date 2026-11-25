@@ -121,7 +121,9 @@ class VisualRotationEstimator:
         # 화면 중심이 어디로 옮겨졌는지로 좌우·상하 회전을 재고, 배경 전체 회전을 roll 로 쓴다
         cx, cy = w / 2.0, h / 2.0
         moved = matrix @ np.array([cx, cy, 1.0])
-        dx, dy = float(moved[0] - cx) / scale, float(moved[1] - cy) / scale     # 원본 px
+        dx, dy = float(moved[0] - cx), float(moved[1] - cy)                     # 줄인 이미지 px
         roll = math.atan2(float(matrix[1, 0]), float(matrix[0, 0]))
-        fx, fy = self.camera.fx, self.camera.fy
+        # 초점거리도 줄인 이미지 기준으로 바꾼다 (카메라 모델과 다른 해상도의 영상이 들어와도 맞는다)
+        fx = self.camera.fx * w / float(self.camera.image_width)
+        fy = self.camera.fy * h / float(self.camera.image_height)
         return -math.atan(dx / fx), -math.atan(dy / fy), roll

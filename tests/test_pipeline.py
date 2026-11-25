@@ -41,55 +41,55 @@ def run(pipeline, detector, n):
     return outs
 
 
-BOLLARD = dict(id=1, cls="bollard", X0=0.1, D0=5.0, H=0.85, W=0.2)
+HYDRANT = dict(id=1, cls="fire_hydrant", X0=0.1, D0=5.0, H=0.80, W=0.25)
 PERSON_LEFT = dict(id=2, cls="person", X0=-1.5, D0=6.0, H=1.7, W=0.5)
 
 
-def test_end_to_end_bollard_tracking_and_ttc():
-    detector = SceneDetector([BOLLARD], user_speed=1.2)
+def test_end_to_end_hydrant_tracking_and_ttc():
+    detector = SceneDetector([HYDRANT], user_speed=1.2)
     pipeline = HazardPipeline(detector=detector, camera=CAM)
     outs = run(pipeline, detector, 11)
 
     first = outs[0]
-    assert first["frames"][0]["detections"][0]["track_id"] == 1     # 스트림 첫 프레임은 바로 ID
+    assert first["tracks"][0]["track_id"] == 1                       # 스트림 첫 프레임은 바로 ID
     assert first["tracks"][0]["reliable"] is False                   # 관측 1개
 
     last = outs[-1]
-    assert len(last["frames"]) == 3
-    assert all(d["track_id"] == 1 for fr in last["frames"] for d in fr["detections"])
+    assert last["frames"] == [{"frame_index": 10, "timestamp": pytest.approx(101.0)}]    # 최신 프레임만
+    assert all(d["track_id"] == 1 for d in pipeline.last_detections)
     track = last["tracks"][0]
     gt = detector.truth[1]
-    assert track["track_id"] == 1 and track["class_name"] == "bollard"
+    assert track["track_id"] == 1 and track["class_name"] == "fire hydrant"
     assert track["path"] == "in_path" and track["reliable"] is True
     assert rel_err(track["ttc_s"], gt["D"] / gt["closing"]) < 0.08
     assert rel_err(track["distance_m"], gt["D"]) < 0.10
 
 
 def test_new_object_gets_id_one_frame_after_it_appears():
-    detector = SceneDetector([BOLLARD], user_speed=1.0)
+    detector = SceneDetector([HYDRANT], user_speed=1.0)
     pipeline = HazardPipeline(detector=detector, camera=CAM)
-    outs = run(pipeline, detector, 3)
-    detector.objs = [BOLLARD, PERSON_LEFT]                            # 프레임 3에 사람 등장
-    outs += run(pipeline, detector, 2)
-
-    appear = outs[3]
-    ids = sorted((d["track_id"] is None, d["class_name"]) for d in appear["frames"][-1]["detections"])
-    assert ids == [(False, "bollard"), (True, "person")]               # 첫 프레임: 검출은 있지만 ID 없음
+    run(pipeline, detector, 3)
+    detector.objs = [HYDRANT, PERSON_LEFT]                            # 프레임 3에 사람 등장
+    appear = run(pipeline, detector, 1)[0]
+    ids = sorted((d["track_id"] is None, d["class_name"]) for d in pipeline.last_detections)
+    assert ids == [(False, "fire_hydrant"), (True, "person")]          # 첫 프레임: 검출은 있지만 ID 없음
     assert [t["track_id"] for t in appear["tracks"]] == [1]            # tracks 에도 없음
 
-    nxt = outs[4]
-    person = next(d for d in nxt["frames"][-1]["detections"] if d["class_name"] == "person")
+    nxt = run(pipeline, detector, 1)[0]
+    person = next(d for d in pipeline.last_detections if d["class_name"] == "person")
     assert person["track_id"] == 2
     assert [t["track_id"] for t in nxt["tracks"]] == [1, 2]
+    assert nxt["tracks"][1]["closing_speed_mps"] == 1.11               # 관측 1개: 접근 속도를 몰라 정지 물체로 가정
+    assert nxt["tracks"][1]["reliable"] is False
 
 
 def test_low_confidence_untracked_boxes_are_hidden_but_tracked_ones_kept():
     weak = {"class_id": 0, "class_name": "person", "confidence": 0.15, "bbox": [500, 100, 540, 200]}
     medium = {"class_id": 0, "class_name": "person", "confidence": 0.3, "bbox": [20, 100, 60, 200]}
-    detector = SceneDetector([BOLLARD], user_speed=1.0, extra={2: [weak, medium]})
+    detector = SceneDetector([HYDRANT], user_speed=1.0, extra={2: [weak, medium]})
     pipeline = HazardPipeline(detector=detector, camera=CAM)
-    outs = run(pipeline, detector, 3)
-    confs = sorted(d["confidence"] for d in outs[2]["frames"][-1]["detections"])
+    run(pipeline, detector, 3)
+    confs = sorted(d["confidence"] for d in pipeline.last_detections)
     assert confs == [0.3, 0.9]               # 0.15 (ID 없음, 0.25 미만) 은 빠지고 0.3 은 ID 없이 남음
 
     # 추적 중인 물체는 신뢰도가 0.2 로 떨어져도 track_id 를 유지하고 출력에 남는다
@@ -98,18 +98,19 @@ def test_low_confidence_untracked_boxes_are_hidden_but_tracked_ones_kept():
     for k in range(3):
         pipeline.process_detections([[*box, 0.9, 0]], k * 0.1, 640, 480)
     out = pipeline.process_detections([[*box, 0.2, 0]], 0.3, 640, 480)
-    det = out["frames"][-1]["detections"][0]
+    det = pipeline.last_detections[0]
     assert det["track_id"] == 1 and det["confidence"] == pytest.approx(0.2)
+    assert out["tracks"][0]["track_id"] == 1
 
 
 def test_nx6_array_input_uses_coco_names():
     pipeline = HazardPipeline(camera=CAM)
     out = pipeline.process_detections(np.array([[300, 150, 340, 300, 0.9, 0], [10, 10, 10, 50, 0.9, 2]]),
                                       0.0, 640, 480)
-    dets = out["frames"][-1]["detections"]
+    dets = pipeline.last_detections
     assert len(dets) == 1                                             # 폭 0 인 bbox 는 버림
     assert dets[0]["class_name"] == "person" and dets[0]["track_id"] == 1
-    assert out["frames"][-1]["image"] is None
+    assert [t["class_name"] for t in out["tracks"]] == ["person"]
 
 
 def test_time_going_backwards_resets_pipeline():
@@ -119,17 +120,16 @@ def test_time_going_backwards_resets_pipeline():
     pipeline.process_detections([[100, 150, 140, 300, 0.9, 0], *box], 10.1, 640, 480)
     pipeline.process_detections([[100, 150, 140, 300, 0.9, 0], *box], 10.2, 640, 480)
     out = pipeline.process_detections([[100, 150, 140, 300, 0.9, 0]], 3.0, 640, 480)
-    assert len(out["frames"]) == 1
-    assert out["frames"][0]["detections"][0]["track_id"] == 1         # ID 가 1부터 다시
-    assert out["frames"][0]["frame_index"] == 3                       # 자동 프레임 번호는 이어 감
+    assert [t["track_id"] for t in out["tracks"]] == [1]              # ID 가 1부터 다시
+    assert out["frames"] == [{"frame_index": 3, "timestamp": 3.0}]    # 자동 프레임 번호는 이어 감
 
 
 def test_image_size_change_resets_and_rescales_camera():
     pipeline = HazardPipeline(camera=CameraModel(640, 480, height_m=1.0))
     pipeline.process_detections([[300, 150, 340, 300, 0.9, 0]], 0.0, 640, 480)
     out = pipeline.process_detections([[150, 75, 170, 150, 0.9, 0]], 0.1, 320, 240)
-    assert (out["image_width"], out["image_height"]) == (320, 240)
-    assert len(out["frames"]) == 1
+    assert (pipeline.camera.image_width, pipeline.camera.image_height) == (320, 240)
+    assert [t["track_id"] for t in out["tracks"]] == [1]
     assert pipeline.camera.fx == pytest.approx(CAM.fx / 2)
     assert pipeline.camera.height_m == 1.0
 
@@ -140,8 +140,9 @@ def test_process_image_failures_return_success_false():
 
     pipeline = HazardPipeline(detector=broken)
     out = pipeline.process_image(IMAGE, 0.0)
-    assert out["success"] is False and (out["image_width"], out["image_height"]) == (640, 480)
-    assert pipeline.process_image(None, 0.1)["success"] is False
+    assert out == {"success": False, "frames": [{"frame_index": 0, "timestamp": 0.0}], "tracks": []}
+    assert pipeline.process_image(None, 0.1) == {
+        "success": False, "frames": [{"frame_index": 1, "timestamp": 0.1}], "tracks": []}
 
     with pytest.raises(RuntimeError):
         HazardPipeline().process_image(IMAGE, 0.0)

@@ -2,7 +2,7 @@
 features.py — 트랙별 위험 지표 계산 (TTC, 거리, 방위각, 접근 속도, 경로 판정).
 
 입력: 프레임마다 track_id 가 붙은 검출들
-출력: 트랙마다 TrackFeatures 하나 (output.py 가 그중 위험도 파트에 필요한 9개 필드만 골라 내보낸다)
+출력: 트랙마다 TrackFeatures 하나 (output.py 가 그중 위험도 분석 파트에 필요한 8개 필드만 골라 내보낸다)
 
 핵심 아이디어
     1) TTC(충돌까지 남은 시간)는 카메라 보정 없이 bbox 크기 변화만으로 계산한다.
@@ -169,9 +169,8 @@ class PathDecision:
 class TrackFeatures:
     """트랙 하나의 위험 지표 전체.
 
-    위험도 파트로 보내는 것은 이 중 9개 필드(track_id, class_name, confidence_mean→confidence,
-    distance_m, bearing_deg, ttc_s, closing_speed_mps, path, reliable)다 (output.track_record).
-    나머지는 디버깅·시각화·추후 확장용으로 같이 계산해 둔다.
+    위험도 분석 파트로 보내는 것은 이 중 8개 필드(track_id, class_name, distance_m, closing_speed_mps,
+    bearing_deg, ttc_s, path, reliable)다 (output.track_record). 나머지는 디버깅·시각화·추후 확장용이다.
 
     Attributes:
         track_id: 추적 ID.
@@ -188,6 +187,7 @@ class TrackFeatures:
         bearing_rate_deg_s: 방위각 변화율(도/s).
         distance_m: 지금의 거리(m). 추정할 수 없으면 None.
         distance_source: "ground" / "size" / "fused".
+            근사값(approx_distance)이면 "width"(폭) / "coast"(마지막 거리와 속도로 이어 감) / "near_bound"(상한).
         distance_rel_err: 거리의 상대 오차 (예: 0.1 = ±10 %).
         lateral_m: 지금의 좌우 위치 X(m). 오른쪽 +.
         expansion_rate_per_s: 확장률 ε (1/s).
@@ -249,8 +249,8 @@ class TrackFeatures:
         """지표를 믿을 만한지.
 
         flags 에 UNRELIABLE_FLAGS(few_obs, scale_unavailable, small_bbox, poor_fit,
-        no_distance, low_confidence) 중 하나라도 있으면 False.
-        truncated, bearing_biased, lateral_approx, distance_inconsistent, turning 은 참고용 경고라서
+        no_distance, approx_distance, low_confidence) 중 하나라도 있으면 False.
+        truncated, bearing_biased, lateral_approx, distance_inconsistent, speed_held, turning 은 참고용 경고라서
         reliable 에 영향을 주지 않는다 (turning 은 entering / crossing / leaving 판정만 막는다).
         """
         return not (set(self.flags) & UNRELIABLE_FLAGS)
@@ -698,11 +698,16 @@ class HazardFeatureExtractor:
         self._last_timestamp: Optional[float] = None
         # 프레임 번호 → (시각, 그 순간의 기준 방향). 카메라 각도가 있던 프레임만 들어 있다.
         self._references: Dict[int, Tuple[float, ReferenceState]] = {}
+        self._widths: Dict[int, float] = {}                      # 트랙별 실제 폭(m). 가까워져 거리를 못 잴 때 쓴다
+        # 트랙별 (시각, 접근 속도, 거리): 마지막으로 믿을 만했던 값
+        self._closings: Dict[int, Tuple[float, float, float]] = {}
 
     def reset(self) -> None:
         """모든 트랙 기록을 지운다 (새 스트림 시작, 추적기 초기화와 함께 호출)."""
         self._history.clear()
         self._first_seen.clear()
+        self._widths.clear()
+        self._closings.clear()
         self._last_timestamp = None
         self._references.clear()
         self._gait.reset()
@@ -807,6 +812,8 @@ class HazardFeatureExtractor:
         for tid in expired:
             del self._history[tid]
             self._first_seen.pop(tid, None)
+            self._widths.pop(tid, None)
+            self._closings.pop(tid, None)
         if self._filter is not None and expired:
             self._filter.forget(self._history.keys())
         # 기준 방향은 관측 창(좌우 속도 창)보다 오래 된 것을 지운다. 여유로 1초 더 둔다.
@@ -868,12 +875,18 @@ class HazardFeatureExtractor:
                                          self._lateral_speed_window(view, window, dim))
         flags += new_flags
 
-        # 5. 거리
+        # 5. 거리 (직접 잴 수 없으면 근사: 바로 앞까지 와서 발이 화면 아래로 잘린 물체 등)
+        now = raw_last.t if timestamp is None else timestamp
         rng = estimate_track_range(cam, window, prior, dim, expansion.y_now, cfg)
+        approx = False
+        if rng is None:
+            rng = self._approx_range(track_id, last, prior, dim, expansion.y_now, now)
+            approx = rng is not None
+            flags.append("approx_distance" if approx else "no_distance")
+        elif seen_now and len(window) >= cfg.reliable_min_obs:
+            self._remember_width(track_id, last, rng.distance_m)
         if rng is not None and rng.inconsistent:
             flags.append("distance_inconsistent")
-        if rng is None:
-            flags.append("no_distance")
         dist = rng.distance_m if rng is not None else None
 
         # 6. 미터 단위 운동량: 거리 하나로 스케일만 정하고 나머지는 영상 변화율로 계산
@@ -892,6 +905,11 @@ class HazardFeatureExtractor:
                     lat_contact = (lateral.p_now + lateral.slope_p * ttc) * k
             elif lateral.tan_rate is not None:
                 lat_speed = dist * lateral.tan_rate  # 근사: 거리 변화 무시
+        # 이어 간(coast) 거리는 잰 값이 아니므로 다시 기억하지 않는다
+        trusted = len(window) >= cfg.reliable_min_obs and seen_now and not (approx and rng.source == "coast")
+        closing, held = self._hold_closing(track_id, now, closing, dist, trusted)
+        if held:
+            flags.append("speed_held")
 
         # 7. 경로 판정 / 분류 / 품질
         mean_conf = sum(o.confidence for o in window) / len(window)
@@ -906,11 +924,16 @@ class HazardFeatureExtractor:
         decision = classify_path(
             cam, self.corridor, last.bbox, dist, lateral_m, lat_speed, lat_contact, ttc, closing,
             speed_min_mps=speed_min, predictions_blocked=bool(set(flags) & set(cfg.path_block_flags)))
+        if approx:
+            # 근사 거리만으로는 통로 판정이 치우칠 수 있어, 거리를 모를 때와 같이 화면 중앙 띠로 판정한다.
+            # 자기 폭으로 구한 거리는 비교적 정확하므로 미터 단위 판정도 함께 본다 (둘 중 하나라도 통로 안이면 in_path).
+            band = classify_path(cam, self.corridor, last.bbox, None, None, None, None, None)
+            if rng.source != "width" or band.path == "in_path":
+                decision = band
         path = decision.path
         if self._filter is not None:
             if seen_now:
-                path = self._filter.update(track_id, raw_last.t if timestamp is None else timestamp,
-                                           decision.path, decision.outside_margin_m)
+                path = self._filter.update(track_id, now, decision.path, decision.outside_margin_m)
             else:
                 path = self._filter.get(track_id) or path
         bearing_rate = None
@@ -953,6 +976,70 @@ class HazardFeatureExtractor:
             stabilized=reference is not None and all(o.camera is not None for o in window),
             turn_rate_dps=turn_rate,
         )
+
+    # ------------------------------------------------------------------ 바로 앞 물체 (거리·속도를 직접 못 잴 때)
+    def _remember_width(self, track_id: int, last: Observation, distance_m: float) -> None:
+        """거리를 잴 수 있을 때 물체의 실제 폭(m)을 기억해 둔다: W = w_px · D / fx (좌우로 잘린 bbox 는 제외)."""
+        if _LEFT_RIGHT & set(last.borders):
+            return
+        width = bbox_width(last.bbox) * distance_m / self.camera.fx
+        old = self._widths.get(track_id)
+        self._widths[track_id] = width if old is None else old + self.cfg.width_memory_rate * (width - old)
+
+    def _approx_range(self, track_id: int, last: Observation, prior: ClassPrior, dim: Optional[str],
+                      y_now: Optional[float], now: float) -> Optional[FusedRange]:
+        """거리를 직접 잴 수 없을 때의 근사 거리. 근사할 근거도 없으면 None.
+
+        물체가 바로 앞까지 오면 발(bbox 하단)이 화면 아래로 잘려 지면 기하와 키 기반 거리를 쓸 수 없다.
+        가장 위험한 순간에 거리가 사라지지 않도록 다음 근거를 쓴다 (①이 없으면 ②, 그리고 ③을 넘지 않게).
+            ① 폭 "width": 앞서 기억해 둔 이 물체의 실제 폭(없으면 클래스 평균 폭) W 로 D = fx · W / w_px
+               (좌우가 잘리지 않았을 때)
+            ② 이어 가기 "coast": 화면 정면에 걸친 물체가 다가오던 중이면 마지막 거리에서 접근 속도만큼 줄인다
+               (speed_hold_s 초까지. 옆을 지나가는 물체는 눈앞으로 오는 것이 아니므로 쓰지 않는다)
+            ③ 상한 "near_bound": 바닥에 닿은 물체의 하단이 화면 아래로 잘렸으면, 발은 화면 맨 아래 행의 바닥보다
+               가깝다. 다른 근거가 없으면 실제보다 멀게 나올 수 있다.
+        """
+        cam, cfg = self.camera, self.cfg
+        estimate: Optional[Tuple[float, float, str]] = None
+        width_m = self._widths.get(track_id, prior.width_m)
+        memory = self._closings.get(track_id)
+        if width_m is not None and not (_LEFT_RIGHT & set(last.borders)):
+            width_px = 1.0 / y_now if dim == "width" and y_now else bbox_width(last.bbox)
+            estimate = (cam.fx * width_m / width_px, 0.3, "width")
+        elif memory is not None and memory[1] > 0.0 and last.bbox[0] <= cam.cx <= last.bbox[2]:
+            elapsed = min(max(now - memory[0], 0.0), cfg.speed_hold_s)
+            estimate = (memory[2] - memory[1] * elapsed, 0.3, "coast")
+        if prior.grounded and "bottom" in last.borders:
+            bound = ground_range(cam, last.bbox[3])
+            if bound is not None and (estimate is None or bound < estimate[0]):
+                estimate = (bound, 0.5, "near_bound")
+        if estimate is None:
+            return None
+        distance, rel_err, source = estimate
+        return FusedRange(min(max(distance, cfg.min_distance_m), cfg.max_distance_m), rel_err, source, False)
+
+    def _hold_closing(self, track_id: int, now: float, closing: Optional[float], distance: Optional[float],
+                      trusted: bool) -> Tuple[Optional[float], bool]:
+        """접근 속도를 계산할 수 없으면 speed_hold_s 초 동안 마지막 값을 이어 쓴다.
+
+        빠르게 다가온 물체가 화면을 가득 채워 크기 변화를 못 재게 되어도 속도가 사라지지 않게 한다.
+
+        Args:
+            track_id, now: 트랙 번호와 이번 프레임 시각.
+            closing, distance: 이번 프레임의 접근 속도와 거리 (모르면 None).
+            trusted: 이번 값을 기억해 둘 만한지 (관측이 충분한 값만 기억한다).
+
+        Returns:
+            (접근 속도 또는 None, 이전 값을 이어 쓴 것인지)
+        """
+        if closing is not None and distance is not None:
+            if trusted:
+                self._closings[track_id] = (now, closing, distance)
+            return closing, False
+        last = self._closings.get(track_id)
+        if last is not None and 0.0 <= now - last[0] <= self.cfg.speed_hold_s:
+            return last[1], True
+        return None, False
 
     # ------------------------------------------------------------------ 흔들림 보정
     def _reference_for(self, frame_index: int) -> Optional[ReferenceState]:

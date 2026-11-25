@@ -3,10 +3,10 @@
 시각장애인 보행 보조 프로젝트의 **영상 인식 파트**입니다.
 카메라 이미지에서 YOLO로 물체를 검출하고, 물체마다 `track_id`를 붙여 추적한 뒤,
 사용자 정면 진행 경로를 기준으로 **충돌까지 남은 시간(TTC)·거리·방위각·접근 속도·경로 판정**을 계산해
-위험도 파트로 넘길 출력 dict를 만듭니다.
+위험도 분석 파트에 넘길 `tracking_data`를 만듭니다.
 
-> 프로세스 간 통신(ESP32 → 폰 이미지 수신, 위험도 파트로 전송)은 아직 포함하지 않았습니다.
-> 이 저장소는 영상 인식 파트 내부의 함수와 로직만 담고 있습니다.
+> 위험도 분석 파트(`HazardEvaluator`)와 **같은 프로세스**에서 이어 쓰는 것을 전제로 합니다. 연동 방법은 아래 '위험도 분석 파트 연동'을 참고하세요.
+> ESP32 → 폰 이미지 수신은 아직 포함하지 않았습니다.
 
 ## 저장소 구조
 
@@ -20,12 +20,13 @@ object_detected_info/
 ├── features.py    트랙별 위험 지표 계산 (TTC, 거리, 방위각, 접근 속도, 경로 판정, 품질 플래그)
 ├── stabilize.py   걸음 흔들림을 뺀 걷는 방향 추정(칼만 필터), 판정 시간 필터 (numpy만 사용)
 ├── motion.py      영상 광류로 카메라 회전을 재는 선택 모듈 (opencv 필요, IMU가 있으면 쓰지 않음)
-├── output.py      출력 형식 만들기 (frames + tracks)
+├── output.py      위험도 분석 파트로 넘길 tracking_data 만들기
 └── pipeline.py    검출 → 추적 → 지표 → 출력을 프레임마다 묶어 실행하는 HazardPipeline (회전 출처 연결)
 examples/
-├── example_window.py  예시 3프레임으로 출력 형식 확인
+├── example_window.py  예시 3프레임으로 tracking_data 형식 확인
 └── run_video.py       PC 웹캠·카메라 스트림·동영상으로 전체 흐름 시험 (ultralytics, opencv-python 필요)
-tests/                 시험 113개 (핀홀 카메라 투영 시뮬레이션으로 정답과 비교)
+                       hazard_evaluator 모듈이 있으면 위험도 평가까지 이어서 실행
+tests/                 시험 145개 (핀홀 카메라 투영 시뮬레이션으로 정답과 비교)
 ```
 
 모든 함수에 한국어 docstring으로 역할, 계산식, 인자, 반환값을 적어 두었습니다.
@@ -47,7 +48,7 @@ flowchart TD
     H --> I["경로 판정 (프레임별)"]
     I --> L["시간 필터로 안정화: in_path / entering / crossing / leaving / clear"]
     L --> J["품질 플래그 → reliable"]
-    J --> K["출력: frames 최근 3프레임 + tracks"]
+    J --> K["tracking_data → HazardEvaluator.evaluate()"]
 ```
 
 1. **검출**: YOLO26n(NMS 없는 구조)으로 검출합니다. ByteTrack의 저신뢰 연결을 위해 신뢰도 0.1까지 받습니다.
@@ -65,6 +66,8 @@ flowchart TD
 5. **거리** (`features.estimate_track_range`): bbox 하단의 지면 기하(카메라 높이·기울기)와
    클래스 평균 높이 기반 거리를 로그 영역에서 오차 가중 평균합니다. 거리는 지금 값 하나만 쓰고,
    속도는 `거리 × 영상 변화율`로 구합니다(거리를 미분하면 잡음이 커지기 때문).
+   바로 앞(약 1.9 m 안쪽)까지 와서 발이 화면 아래로 잘리면 이 방법을 쓸 수 없어, 기억해 둔 물체의 폭 → 마지막 거리와 속도로 이어 가기
+   → 화면 맨 아래 바닥까지의 거리(상한) 순으로 근사합니다 (`approx_distance` 플래그, `reliable=False`).
 6. **경로 판정** (`features.classify_path`): 통로 = 좌우 ±(0.6 m + 물체 반폭), 앞 8 m 이내. 자세한 조건은 아래 '경로 상태(path)'를 참고하세요.
    예측에 기대는 판정(entering·crossing·leaving)은 좌우 속도가 0.3 m/s(표준오차의 2배)보다 빠를 때만, 관측이 충분하고
    사용자가 빠르게 돌지 않을 때만 냅니다.
@@ -72,35 +75,25 @@ flowchart TD
    카메라 각도에서 걸음 진동을 뺀 '걷는 방향'을 추정해 관측을 그 방향으로 되돌리고, 프레임마다 나온 판정을 시간 필터로 안정화합니다.
    아래 '걸음 흔들림 보정'을 참고하세요.
 
-## 출력 형식
+## 출력 형식 (`tracking_data`)
 
-기존 형식은 그대로 두고 `tracks`만 추가했습니다.
+`process_image` / `process_detections` / `process_window`는 모두 아래 형식의 dict를 돌려줍니다.
+키 이름과 순서는 위험도 분석 파트와 합의한 것이며, 이미지(`np.ndarray`)는 들어가지 않습니다.
 
 ```python
-{
-    "frames": [                                   # 최근 3프레임, 오래된 것부터
-        {
-            "frame_index": 2,
-            "timestamp": 1791124511.0,
-            "image": np.ndarray,
-            "detections": [
-                {"track_id": 1, "class_id": 0, "class_name": "person",
-                 "confidence": 0.93, "bbox": [235, 80, 385, 470]}
-            ]
-        }
+tracking_data = {
+    "success": True,                                            # 추론 성공 여부
+    "frames": [
+        {"frame_index": 2, "timestamp": 1791124511.0}           # 최신 프레임 하나 (초)
     ],
-    "image_width": 640,
-    "image_height": 480,
-    "success": True,
-    "tracks": [
+    "tracks": [                                                 # 최신 프레임에 보인 물체, track_id 오름차순
         {
             "track_id": 1,
             "class_name": "person",
-            "confidence": 0.88,
             "distance_m": 1.92,
+            "closing_speed_mps": 1.35,
             "bearing_deg": -1.25,
             "ttc_s": 1.42,
-            "closing_speed_mps": 1.35,
             "path": "in_path",
             "reliable": True
         }
@@ -108,32 +101,53 @@ flowchart TD
 }
 ```
 
-위 값은 `python examples/example_window.py`의 실제 결과입니다 (사람이 정면에서 다가오고, 자동차는 오른쪽 화면 밖으로 사라진 예시).
-
-### detections
-
-- 검출기가 낸 **bbox 원본**에 추적기가 붙인 `track_id`만 더한 것입니다 (칼만 필터로 보정한 좌표가 아님).
-- `track_id`가 있거나 신뢰도가 0.25 이상인 검출만 넣습니다. 추적용으로만 받은 저신뢰 검출(0.1~0.25)은 빠집니다.
-- `track_id`가 `None`인 경우: 새 물체가 처음 보인 프레임(스트림 첫 프레임 제외),
-  이어 붙일 트랙이 없는 저신뢰 검출, 새 트랙 기준(0.6)에 못 미치는 검출.
-
-### tracks
-
-**최신 프레임에 `track_id`를 달고 보인 물체 전부**가 들어갑니다 (`track_id` 오름차순).
-클래스·거리·경로·신뢰도로는 거르지 않고, 그 판단은 위험도 파트에 맡깁니다.
-최신 프레임에서 사라진 물체는 넣지 않습니다.
+위 값은 `python examples/example_window.py`의 실제 결과입니다.
 
 | 필드 | 의미 |
 |---|---|
-| `track_id` | 추적 ID (`detections`의 `track_id`와 같음) |
-| `class_name` | 최근 1초 동안 신뢰도 합이 가장 큰 클래스 (클래스 깜빡임 방지) |
-| `confidence` | 최근 1초 검출 신뢰도 평균 |
-| `distance_m` | 지금 거리(m). 추정할 수 없으면 `None` |
+| `track_id` | 추적 ID |
+| `class_name` | `person`, `bicycle`, `car`, `motorcycle`, `bus`, `truck`, `fire hydrant`, `stop sign`, `dog` 중 하나 (소문자, 띄어쓰기). 최근 1초 동안 신뢰도 합이 가장 큰 클래스 |
+| `distance_m` | 거리(m). 항상 실수 |
+| `closing_speed_mps` | 접근 속도(m/s). + 다가옴, − 멀어짐. 사용자의 걷는 속도가 포함된 상대 속도. 항상 실수 |
 | `bearing_deg` | 방위각(도). 0 = 정면, + 오른쪽, − 왼쪽 |
-| `ttc_s` | 충돌까지 남은 시간(s). 다가오지 않거나 TTC가 20초를 넘으면 `None` |
-| `closing_speed_mps` | 접근 속도(m/s). + 다가옴, − 멀어짐 |
+| `ttc_s` | 충돌까지 남은 시간(s). 다가오지 않거나, 20초를 넘거나, 계산할 수 없으면 `None` (`None`이 될 수 있는 유일한 값) |
 | `path` | 진행 경로와의 관계 (아래 표) |
 | `reliable` | 위 지표를 믿을 만한지 |
+
+**값을 직접 잴 수 없을 때**
+
+| 상황 | 내보내는 값 |
+|---|---|
+| 발이 화면 아래로 잘림 (약 1.9 m 안쪽) | 근사 거리, `reliable=False` |
+| 화면을 가득 채워 크기 변화를 못 잼 | 1초 동안 마지막 접근 속도를 이어 씀, `reliable=False` |
+| 접근 속도를 아예 모름 (처음 보인 프레임 등) | `1.11` (보행 속도 = 정지한 물체로 가정), `reliable=False`. `OutputConfig(assumed_closing_mps=None)`이면 그 트랙을 뺌 |
+| 거리를 알 근거가 전혀 없음 | 그 트랙을 `tracks`에서 뺌 (필수 값이라 넘길 수 없음) |
+| 합의한 9종이 아닌 클래스 (의자, 벤치 등) | `tracks`에 넣지 않음. `OutputConfig(class_names=...)`로 바꿀 수 있음 |
+| 이미지 없음·검출기 오류 | `success=False`, `tracks=[]`. `frames`에는 그 프레임의 번호와 시각이 들어감 |
+
+`tracking_data`에 없는 값은 화면 표시·디버깅용으로 `pipeline.last_detections`(bbox, 신뢰도)와 `pipeline.last_features`(전체 지표)에서 볼 수 있습니다.
+
+### 위험도 분석 파트 연동
+
+```python
+from hazard_evaluator import HazardEvaluator
+from object_detected_info import CameraModel, HazardPipeline, UltralyticsDetector, VisualRotationEstimator
+
+cam = CameraModel(640, 480)
+pipeline = HazardPipeline(detector=UltralyticsDetector(), camera=cam, rotation_source=VisualRotationEstimator(cam))
+evaluator = HazardEvaluator()                          # 루프 밖에서 1번만 (feedback_id 번호가 이어지도록)
+
+while True:
+    image, timestamp = read_camera()                   # 촬영 시각(초)
+    tracking_data = pipeline.process_image(image, timestamp)
+    result = evaluator.evaluate(tracking_data)         # 실패한 프레임(success=False)도 넘긴다
+```
+
+- `examples/run_video.py`도 같은 순서입니다. `hazard_evaluator.py`를 저장소 루트에 두거나 설치하면 자동으로 연결하고 결과를 JSON의 `result`에 넣습니다.
+- **정지 물체의 접근 속도는 '사용자의 걷는 속도'로 나옵니다.** 위험도 분석 파트는 1.11 m/s를 기준으로 정지/접근을 구분하므로,
+  거리 척도를 정하는 카메라 화각(`CameraModel.hfov_deg`)이 맞아야 합니다. `example.mp4`에서 정지한 물체 12개(주차된 차 11대, 자전거 1대)의 값(`reliable=True`)은 화각 70°(기본값)일 때
+  중앙값 0.8 m/s, 60°에서 0.95 m/s, 52°에서 1.1 m/s였습니다. 실제 카메라의 화각을 재서 넣으세요:
+  폭 W(m)인 물체를 거리 D(m)에서 정면으로 찍어 화면에서 w(px)이면 `hfov_deg = 2·atan(영상폭·W / (2·w·D))`.
 
 ### 경로 상태(path)
 
@@ -152,7 +166,7 @@ flowchart TD
 - 프레임별 원래 판정은 `TrackFeatures.path_raw`(디버깅용)에 남습니다.
 - 카메라가 흔들리면 `bearing_deg`·`distance_m`은 걷는 방향 기준으로 계산됩니다. 카메라 회전 정보가 없으면 카메라 광축 기준입니다.
 
-거리를 모르는 물체는 화면 가운데 띠(가로 중앙 ±25 %)에 걸치면 `in_path`, 아니면 `clear`로 판정합니다.
+거리를 모르거나 근사값뿐인 물체는 화면 가운데 띠(가로 중앙 ±25 %)에 걸치면 `in_path`, 아니면 `clear`로 판정합니다.
 
 `reliable`은 다음 중 하나라도 해당하면 `False`입니다.
 
@@ -163,13 +177,14 @@ flowchart TD
 | `small_bbox` | bbox가 12 px보다 작음 |
 | `poor_fit` | 1/h 회귀의 R²가 0.5 미만 (bbox가 들쭉날쭉) |
 | `no_distance` | 거리 추정 불가 |
+| `approx_distance` | 거리를 직접 잴 수 없어 근사값을 씀 (발이 화면 아래로 잘린 물체 등) |
 | `low_confidence` | 평균 신뢰도 0.4 미만 |
 
 ## 사용법
 
 ```bash
 pip install -r requirements.txt            # numpy (필수), scipy (선택), pytest
-python examples/example_window.py          # 예시 3프레임 → 출력 확인 (--debug: 트랙별 전체 지표)
+python examples/example_window.py          # 예시 3프레임 → tracking_data 확인 (--debug: 트랙별 전체 지표)
 python -m pytest                           # 시험 실행
 ```
 
@@ -182,12 +197,12 @@ from object_detected_info import CameraModel, HazardPipeline, TrackerConfig, Ult
 
 # 1) 파이썬에서 검출까지 (PC)
 pipeline = HazardPipeline(detector=UltralyticsDetector(), camera=CameraModel(640, 480))
-output = pipeline.process_image(bgr_image, capture_time)
+tracking_data = pipeline.process_image(bgr_image, capture_time)
 
 # 2) 검출은 다른 곳(Kotlin + LiteRT)에서 하고 (N, 6) 배열 [x1, y1, x2, y2, conf, cls]만 넘겨받을 때
 pipeline = HazardPipeline(camera=CameraModel(640, 480, height_m=1.2, pitch_deg=5.0),
                           tracker=TrackerConfig(frame_rate=10))
-output = pipeline.process_detections(nx6_array, capture_time, 640, 480, image=bgr_image)
+tracking_data = pipeline.process_detections(nx6_array, capture_time, 640, 480)
 ```
 
 - `timestamp`는 수신 시각이 아니라 **촬영 시각**(초)을 넣어야 TTC가 정확합니다. 시각이 거꾸로 가면 추적 상태를 초기화합니다.
@@ -217,11 +232,11 @@ python examples/run_video.py --source walk.mp4 --show --save out.mp4    # 동영
 
 - 웹캠·스트림은 별도 스레드가 가장 최근 프레임만 남기고 `--fps`(기본 10) 간격으로 처리합니다.
   처리 간격을 실제 시스템(ESP32 → 폰, 약 10 FPS)에 맞추고, 처리가 늦어도 지연이 쌓이지 않게 하기 위해서입니다.
-- 결과 화면의 박스 색은 경로 판정입니다: 빨강 `in_path`, 주황 `entering`, 노랑 `crossing`, 파랑 `leaving`, 초록 `clear`, 회색은 ID 없음.
+- 결과 화면의 박스 색은 경로 판정입니다: 빨강 `in_path`, 주황 `entering`, 노랑 `crossing`, 파랑 `leaving`, 초록 `clear`, 회색은 위험도 분석 파트로 넘기지 않는 검출(ID 없음 또는 합의한 9종이 아님).
   가는 박스와 `?`는 `reliable=False`이고, 왼쪽 위 패널에 트랙별 거리·방위각·TTC·접근 속도와 `reliable=False` 원인이 나옵니다.
   흰 사다리꼴은 통로(좌우 ±0.6 m, 8 m까지)를 `--height`·`--pitch`로 바닥에 투영한 것입니다.
-- 키: `q`/`Esc` 종료, `Space` 일시정지, `r` 추적 초기화. 터미널에는 프레임마다 `tracks`를 한 줄 JSON으로 출력합니다 (`--quiet`로 끔).
-- 거리는 몸 전체(머리~발)가 보여야 제대로 나옵니다. 노트북 바로 앞에 앉아 있으면 bbox 아래쪽이 화면에 잘려 `reliable=False`가 됩니다.
+- 키: `q`/`Esc` 종료, `Space` 일시정지, `r` 추적 초기화. 터미널에는 프레임마다 `tracks`(평가했으면 `result`도)를 한 줄 JSON으로 출력합니다 (`--quiet`로 끔).
+- 거리는 몸 전체(머리~발)가 보여야 제대로 나옵니다. 노트북 바로 앞에 앉아 있으면 bbox 아래쪽이 화면에 잘려 근사값(`reliable=False`)이 됩니다.
   2~5 m 떨어진 곳에서 카메라 쪽으로 걸어오면 TTC·거리·`in_path`를 확인할 수 있습니다.
 - 영상은 좌우 반전하지 않습니다. 방위각 +는 카메라 기준 오른쪽이라, 카메라를 마주 본 사람에게는 왼쪽입니다.
 - `영상 소스를 열 수 없습니다`와 함께 `/dev/video*`가 없다고 나오면 운영체제가 카메라를 인식하지 못한 것입니다.
@@ -238,7 +253,7 @@ from object_detected_info import CameraModel, HazardPipeline, UltralyticsDetecto
 cam = CameraModel(640, 480, height_m=1.2, pitch_deg=5.0)
 pipeline = HazardPipeline(detector=UltralyticsDetector(), camera=cam,
                           rotation_source=VisualRotationEstimator(cam))   # 영상 광류로 카메라 각도 추정 (PC 시험용, opencv 필요)
-output = pipeline.process_image(bgr_image, capture_time)
+tracking_data = pipeline.process_image(bgr_image, capture_time)
 ```
 
 - 카메라 각도의 출처는 `(image, boxes) → CameraRotation(yaw, pitch, roll)` 함수입니다. IMU(자이로)가 있으면 그 값을 넣는 것을 권장하고,
@@ -267,21 +282,31 @@ output = pipeline.process_image(bgr_image, capture_time)
 | 판정 필터 | 켜짐 0.1(in_path)~0.3 s(crossing), 꺼짐 유지 0.4 s (통로에서 0.5 m 이상 벗어나면 0.2 s) |
 | 추적기 | 고신뢰 0.5, 저신뢰 0.1, 새 트랙 0.6, 대기 30프레임(30 FPS 기준) |
 | 검출기 | `yolo26n.pt`, 입력 256×320, 신뢰도 0.1 |
-| 출력 | 최근 3프레임, 이미지 모두 포함(`keep_images="all"`), ID 없는 검출은 신뢰도 0.25 이상만 |
+| 출력 | 합의한 9종 클래스만, 접근 속도를 모르면 1.11 m/s(`assumed_closing_mps`), 화면 표시용 검출은 ID가 있거나 신뢰도 0.25 이상 |
+| 가까운 물체 | 근사 거리 하한 0.3 m, 접근 속도 1 s 이어 쓰기(`speed_hold_s`), 사람 평균 폭 0.5 m |
 
 클래스별 실제 높이(`CLASS_PRIORS`, 예: 사람 1.65 m ± 12 %)는 대략값이라 실제 데이터로 보정하는 것을 권장합니다.
 좌우 속도 문턱 0.3 m/s(`lateral_speed_eps`), 시간 필터(`PathFilterConfig`)와 흔들림 보정(`GaitConfig`)도 여기서 바꿉니다.
 
 ## 검증
 
-`tests/`의 시험 113개는 핀홀 카메라로 3차원 물체 움직임을 투영해 bbox를 만들고, 추정값을 정답과 비교합니다.
+`tests/`의 시험 145개는 핀홀 카메라로 3차원 물체 움직임을 투영해 bbox를 만들고, 추정값을 정답과 비교합니다.
 
 - 사용자가 1.2 m/s로 걸을 때 정면 볼라드: TTC 오차 8 % 이내, 거리 10 % 이내
 - 앞을 가로지르는 보행자 → `crossing`, 비스듬히 다가오는 충돌 코스 → `entering`, 옆을 지나가는 차 → `clear`
 - bbox 좌표 잡음 1.5 px: TTC 오차 중앙값 15 % 이내
 - 추적기: 첫 프레임 즉시 ID, 새 물체는 두 번째 프레임부터 ID, 저신뢰 검출로 트랙 유지, 1초 이내 재등장 시 같은 ID, 카메라 회전 보정
 - 흔들림 보정: 걸음 주기 0.6~1.05 Hz 어디서든 흔들림이 줄고, 회전해도 방향을 지연 없이 따라감. 판정 시간 필터(10·24 FPS 같은 시각 동작, 저프레임 동작)
-- 예시 3프레임의 출력이 위 출력 형식과 정확히 일치
+- `tracking_data`: 예시 3프레임의 출력이 합의한 형식과 정확히 일치, 키·순서·타입·클래스 이름 검사, 필수 값은 항상 실수, 실패 프레임 형식
+- 위험도 분석 파트 연동: 요구사항대로 값을 엄격하게 검사하는 대역 평가기로 55프레임 연속 처리, 평가기는 한 번만 생성
+  (실제 `hazard_evaluator` 모듈은 이 저장소에 없어 시험하지 못함)
+- 가까운 물체: 정면 물체가 0.6 m(낮은 물체 0.8 m)까지 사라지지 않고 거리 오차 25 % 이내, 옆을 지나는 차는 `in_path`가 되지 않음
+
+### 가까운 물체의 거리·접근 속도 (측정)
+
+시뮬레이션(보행 1.2 m/s, 걸음 흔들림, 좌표 잡음 2 px, 10 FPS, 20회)에서 정면 사람·자전거·차·볼라드의 0.5~2 m 구간
+거리 오차는 중앙값 3 % 이내, 90 %가 12 % 이내이고 접근 속도 오차는 중앙값 0.1 m/s 이내입니다. 1.8 m 앞에 갑자기 나타난 사람은 거리 오차 중앙값 −7 %입니다.
+시뮬레이션의 물체는 폭이 일정하므로, 팔을 흔들거나 옆으로 선 실제 사람은 오차가 더 클 수 있습니다.
 
 ### 흔들림 보정 효과 (측정)
 
@@ -298,6 +323,6 @@ output = pipeline.process_image(bgr_image, capture_time)
 ## 아직 구현하지 않은 것
 
 - ESP32 → 폰 이미지 수신 (받은 JPEG를 이미지로 바꾸는 `decode_jpeg`만 준비)
-- 위험도 파트 프로세스로의 전송 (프로세스 간 통신)
+- 실제 `hazard_evaluator` 모듈과의 연동 시험 (대역으로만 확인)
 - Kotlin LiteRT 추론과 레터박스 좌표 변환
-- 실제 착용 위치에 맞춘 카메라 높이·기울기 보정, 클래스 높이 사전정보 보정
+- 실제 카메라의 화각과 착용 위치에 맞춘 높이·기울기 보정, 클래스 높이 사전정보 보정 (`stop sign` 0.75 m는 국내 규격 미확인)

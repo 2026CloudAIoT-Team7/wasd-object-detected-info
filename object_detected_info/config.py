@@ -10,7 +10,7 @@ config.py — 영상 인식 파트 전체에서 쓰는 설정값과 클래스 �
 - PathFilterConfig: 판정이 깜빡이지 않도록 하는 시간 필터
 - TrackerConfig   : ByteTrack 방식 추적기의 임계값
 - DetectorConfig  : YOLO 검출기 설정
-- OutputConfig    : 출력 형식(frames 창 길이, 이미지 포함 방식, 출력할 검출 기준)
+- OutputConfig    : 위험도 분석 파트로 넘길 tracking_data 설정(넘길 클래스, 접근 속도를 모를 때의 값)
 - ClassPrior      : 클래스별 실제 높이·불확실도·범주·지면 접지 여부 (CLASS_PRIORS)
 """
 from __future__ import annotations
@@ -127,8 +127,13 @@ UNRELIABLE_FLAGS = frozenset({
     "small_bbox",         # bbox 가 너무 작아 크기 변화가 잡음에 묻힘
     "poor_fit",           # 1/h 회귀의 적합도(R²)가 낮음
     "no_distance",        # 거리를 추정할 수 없음
+    "approx_distance",    # 거리를 직접 잴 수 없어 근사값을 씀 (바로 앞에서 발이 화면 아래로 잘린 물체 등)
     "low_confidence",     # 평균 검출 신뢰도가 낮음
 })
+
+# 위험도 분석 파트(HazardEvaluator)와 합의한 클래스 이름. 소문자, 띄어쓰기 포함.
+HAZARD_CLASS_NAMES: Tuple[str, ...] = (
+    "person", "bicycle", "car", "motorcycle", "bus", "truck", "fire hydrant", "stop sign", "dog")
 
 
 @dataclass
@@ -159,6 +164,10 @@ class FeatureConfig:
         path_block_flags: 이 플래그가 하나라도 있으면 예측에 기대는 판정(entering, crossing, leaving)을 내지 않는다.
         turn_gate_dps: 사용자가 이보다 빠르게(도/s) 방향을 바꾸는 동안에는 "turning" 플래그를 달아
             예측에 기대는 판정을 막는다 (카메라 회전 정보가 있을 때만). 0 이면 쓰지 않는다.
+        min_distance_m: 근사 거리(approx_distance)의 하한(m).
+        width_memory_rate: 물체의 실제 폭을 기억할 때 새 값을 반영하는 비율 (0~1, 클수록 빨리 바뀜).
+        speed_hold_s: 접근 속도를 계산할 수 없게 되었을 때 마지막 값을 이어 쓰는 시간(s).
+            정면 물체의 거리도 이 시간 동안 마지막 거리와 속도로 이어 간다.
     """
 
     window_s: float = 1.0
@@ -178,8 +187,12 @@ class FeatureConfig:
     lateral_speed_window_s: float = 1.5
     lateral_speed_z: float = 2.0
     path_block_flags: Tuple[str, ...] = (
-        "few_obs", "small_bbox", "scale_unavailable", "no_distance", "low_confidence", "bearing_biased", "turning")
+        "few_obs", "small_bbox", "scale_unavailable", "no_distance", "approx_distance", "low_confidence",
+        "bearing_biased", "turning")
     turn_gate_dps: float = 15.0
+    min_distance_m: float = 0.3
+    width_memory_rate: float = 0.3
+    speed_hold_s: float = 1.0
 
 
 @dataclass
@@ -291,20 +304,19 @@ class DetectorConfig:
 
 @dataclass
 class OutputConfig:
-    """출력 형식 설정.
+    """위험도 분석 파트로 넘길 tracking_data 설정.
 
     Attributes:
-        window_frames: 출력 frames 에 담는 최근 프레임 수.
-        keep_images: frames[].image 처리 방식.
-            "all"    = 모든 프레임에 이미지 (합의한 기본 형식)
-            "latest" = 최신 프레임에만 이미지, 나머지는 None
-            "none"   = 모두 None
-        min_untracked_conf: track_id 가 없는 검출을 detections 에 남길 최소 신뢰도.
-            track_id 가 있는 검출은 신뢰도와 상관없이 남긴다.
+        class_names: tracks 에 넣을 클래스. 위험도 분석 파트와 합의한 9종이 기본이다.
+            비교할 때 대소문자·밑줄·하이픈은 무시하고, 내보낼 때는 소문자와 띄어쓰기로 통일한다.
+        assumed_closing_mps: 접근 속도를 계산할 수 없는 물체(처음 보인 프레임 등)에 넣을 값(m/s).
+            1.11 은 위험도 분석 파트가 쓰는 보행 속도로, '정지한 물체'로 가정한다는 뜻이다.
+            이 값을 쓴 트랙은 reliable 을 False 로 내보낸다. None 이면 그런 트랙을 tracks 에서 뺀다.
+        min_untracked_conf: track_id 가 없는 검출을 pipeline.last_detections(화면 표시·디버깅용)에 남길 최소 신뢰도.
     """
 
-    window_frames: int = 3
-    keep_images: str = "all"
+    class_names: Tuple[str, ...] = HAZARD_CLASS_NAMES
+    assumed_closing_mps: Optional[float] = 1.11
     min_untracked_conf: float = 0.25
 
 
@@ -323,18 +335,21 @@ class ClassPrior:
             AI Hub '인도 보행 영상'의 이동체 13종·고정체 16종 분류를 따른다.
         grounded: 바닥에 닿아 있는 물체인지. False(신호등·표지판처럼 공중에 있는 물체)면
             bbox 하단이 지면이 아니므로 지면 기하 거리 추정을 하지 않는다.
+        width_m: 실제 폭(m). 처음부터 발이 잘린 채 바로 앞에 나타난 물체의 근사 거리에만 쓴다.
+            보는 방향에 따라 폭이 크게 달라지는 물체(차, 자전거 등)는 None.
     """
 
     height_m: Optional[float]
     rel_sigma: float
     category: str
     grounded: bool = True
+    width_m: Optional[float] = None
 
 
 # 높이는 대략값이다. 실제 데이터로 보정해서 쓴다.
 CLASS_PRIORS: Dict[str, ClassPrior] = {
     # 이동체
-    "person": ClassPrior(1.65, 0.12, "dynamic"),
+    "person": ClassPrior(1.65, 0.12, "dynamic", width_m=0.50),
     "bicycle": ClassPrior(1.05, 0.15, "dynamic"),
     "car": ClassPrior(1.50, 0.15, "dynamic"),
     "motorcycle": ClassPrior(1.20, 0.20, "dynamic"),
@@ -364,7 +379,7 @@ CLASS_PRIORS: Dict[str, ClassPrior] = {
     "traffic_light_controller": ClassPrior(None, 0.0, "static"),
     "traffic_light": ClassPrior(None, 0.0, "static", grounded=False),
     "traffic_sign": ClassPrior(None, 0.0, "static", grounded=False),
-    "stop_sign": ClassPrior(None, 0.0, "static", grounded=False),
+    "stop_sign": ClassPrior(0.75, 0.25, "static", grounded=False),  # 표지판 면만 (미국 0.75~0.9 m, 국내 규격은 미확인)
 }
 
 # 사전정보에 없는 클래스: 크기 정보는 없고, 바닥에 닿아 있다고 가정한다.

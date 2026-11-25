@@ -1,67 +1,63 @@
 """
-output.py — 위험도 파트로 넘길 출력 dict 를 만든다.
+output.py — 위험도 분석 파트(HazardEvaluator.evaluate)에 넘길 tracking_data 를 만든다.
 
-출력 형식 = 기존 형식 그대로 + "tracks"
-{
-    "frames": [                               # 최근 window_frames(기본 3)개 프레임, 오래된 것부터
-        {
-            "frame_index": 2,
-            "timestamp": 1791124511.0,
-            "image": np.ndarray,              # OutputConfig.keep_images 에 따라 None 일 수 있음
-            "detections": [
-                {"track_id": 1, "class_id": 0, "class_name": "person",
-                 "confidence": 0.93, "bbox": [235, 80, 385, 470]}
-            ]
-        }
+형식 (키 이름과 순서까지 위험도 분석 파트와 합의한 것)
+tracking_data = {
+    "success": True,                          # 추론 성공 여부
+    "frames": [
+        {"frame_index": 2, "timestamp": 1791124511.0}      # 최신 프레임 하나 (이미지는 넣지 않음)
     ],
-    "image_width": 640,
-    "image_height": 480,
-    "success": True,
     "tracks": [                               # 최신 프레임에 보인 트랙마다 하나 (track_id 오름차순)
-        {"track_id": 1, "class_name": "person", "confidence": 0.88, "distance_m": 1.92,
-         "bearing_deg": -1.25, "ttc_s": 1.42, "closing_speed_mps": 1.35,
-         "path": "in_path", "reliable": True}
+        {"track_id": 1, "class_name": "person", "distance_m": 1.92, "closing_speed_mps": 1.35,
+         "bearing_deg": -1.25, "ttc_s": 1.42, "path": "in_path", "reliable": True}
     ]
 }
 
-detections 와 tracks 의 차이
-    detections: 프레임마다 검출기가 낸 bbox 원본 (+ 추적기가 붙인 track_id, 없으면 None)
-    tracks    : 최신 프레임에 보인 트랙마다 최근 1초 관측으로 계산한 위험 지표
+지키는 약속
+    - 모든 값은 파이썬 기본형이다 (numpy 배열·스칼라, NaN, inf 없음). json.dumps 도 그대로 된다.
+    - class_name 은 합의한 이름(OutputConfig.class_names)만, 소문자·띄어쓰기로 통일해서 낸다 ("fire hydrant").
+      그 밖의 클래스(의자, 벤치 등)는 tracks 에 넣지 않는다.
+    - distance_m, closing_speed_mps, bearing_deg 는 항상 실수다. None 이 될 수 있는 것은 ttc_s 뿐이다.
+    - closing_speed_mps 는 다가오면 +, 멀어지면 − 이고, 사용자의 걷는 속도가 포함된 상대 속도다.
 """
 from __future__ import annotations
 
 import math
-from collections import deque
-from typing import Any, Deque, Dict, Iterable, List, Mapping, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
+
+from .config import OutputConfig
 
 TRACK_FIELDS = (
     "track_id",
     "class_name",
-    "confidence",
     "distance_m",
+    "closing_speed_mps",
     "bearing_deg",
     "ttc_s",
-    "closing_speed_mps",
     "path",
     "reliable",
 )
-KEEP_IMAGE_MODES = ("all", "latest", "none")
 
 
 # ---------------------------------------------------------------------------
-# 숫자 정리
+# 값 정리
 # ---------------------------------------------------------------------------
 def round_or_none(value: Optional[float], ndigits: int = 2) -> Optional[float]:
-    """실수를 ndigits 자리로 반올림한다. None, NaN, ±inf 는 None 으로 바꾼다.
-
-    위험도 파트가 JSON 등으로 받을 때 NaN 이 섞이면 파싱 오류가 나므로 미리 None 으로 바꾼다.
-    """
+    """실수를 ndigits 자리로 반올림한 파이썬 float 를 만든다. None, NaN, ±inf 는 None 으로 바꾼다."""
     if value is None:
         return None
     value = float(value)
     if not math.isfinite(value):
         return None
     return round(value, ndigits)
+
+
+def output_class_name(name: object) -> str:
+    """클래스 이름을 위험도 분석 파트와 합의한 표기(소문자, 띄어쓰기)로 바꾼다.
+
+    예: "Fire_Hydrant" → "fire hydrant", "stop-sign" → "stop sign"
+    """
+    return " ".join(str(name).lower().replace("_", " ").replace("-", " ").split())
 
 
 def _is_integer(value: Any) -> bool:
@@ -74,10 +70,7 @@ def _is_integer(value: Any) -> bool:
 
 
 def _coord(value: Any) -> Any:
-    """bbox 좌표 하나를 정리한다. 정수는 정수로 두고, 실수는 소수 첫째 자리로 반올림한다.
-
-    예시 데이터처럼 정수 좌표를 넣으면 그대로 나오고, YOLO 의 실수 좌표는 0.1 px 단위로 정리된다.
-    """
+    """bbox 좌표 하나를 정리한다. 정수는 정수로 두고, 실수는 소수 첫째 자리로 반올림한다."""
     if _is_integer(value):
         return int(value)
     return round_or_none(value, 1)
@@ -90,13 +83,8 @@ def _field(det: Any, name: str, default: Any = None) -> Any:
     return getattr(det, name, default)
 
 
-# ---------------------------------------------------------------------------
-# frames
-# ---------------------------------------------------------------------------
 def detection_record(det: Any) -> Dict[str, Any]:
-    """검출 하나를 출력 형식의 dict 로 바꾼다.
-
-    키 순서는 기존 형식과 같다: track_id, class_id, class_name, confidence, bbox.
+    """검출 하나를 dict 로 바꾼다 (pipeline.last_detections 용. tracking_data 에는 들어가지 않는다).
 
     Args:
         det: detector.Detection 또는 같은 키를 가진 dict.
@@ -114,177 +102,76 @@ def detection_record(det: Any) -> Dict[str, Any]:
     }
 
 
-def frame_record(frame_index: int, timestamp: float, image: Any, detections: Iterable[Any]) -> Dict[str, Any]:
-    """프레임 하나를 출력 형식의 dict 로 바꾼다.
-
-    Args:
-        frame_index: 프레임 번호.
-        timestamp: 촬영 시각(초).
-        image: 원본 이미지 (np.ndarray). 넣지 않으려면 None.
-        detections: 이 프레임에 출력할 검출들.
-
-    Returns:
-        {"frame_index", "timestamp", "image", "detections"}
-    """
-    return {
-        "frame_index": int(frame_index),
-        "timestamp": float(timestamp),
-        "image": image,
-        "detections": [detection_record(d) for d in detections],
-    }
-
-
-class FrameWindow:
-    """최근 N 개 프레임 기록을 보관하는 창 (출력의 "frames").
-
-    keep_images 에 따라 이미지를 남기는 방식이 다르다.
-        "all"    : 모든 프레임에 이미지를 남긴다 (합의한 기본 형식).
-        "latest" : 최신 프레임에만 남기고, 새 프레임이 들어오면 이전 프레임 이미지는 None 으로 바꾼다.
-                   (640×480×3 이미지 한 장이 약 0.9 MB 라 메모리를 아낄 때 사용)
-        "none"   : 이미지를 모두 None 으로 둔다.
-    """
-
-    def __init__(self, size: int = 3, keep_images: str = "all") -> None:
-        """창 크기와 이미지 보관 방식을 정한다.
-
-        Raises:
-            ValueError: keep_images 가 "all" / "latest" / "none" 이 아닐 때.
-        """
-        if keep_images not in KEEP_IMAGE_MODES:
-            raise ValueError(f"keep_images must be one of {KEEP_IMAGE_MODES}, got {keep_images!r}")
-        self.keep_images = keep_images
-        self._frames: Deque[Dict[str, Any]] = deque(maxlen=max(1, int(size)))
-
-    def __len__(self) -> int:
-        """보관 중인 프레임 수."""
-        return len(self._frames)
-
-    def clear(self) -> None:
-        """보관 중인 프레임을 모두 지운다."""
-        self._frames.clear()
-
-    def push(self, record: Dict[str, Any]) -> None:
-        """새 프레임 기록을 넣는다. 창이 가득 차면 가장 오래된 프레임이 빠진다.
-
-        Args:
-            record: frame_record() 로 만든 dict.
-        """
-        record = dict(record)
-        if self.keep_images == "none":
-            record["image"] = None
-        elif self.keep_images == "latest" and self._frames:
-            self._frames[-1] = {**self._frames[-1], "image": None}
-        self._frames.append(record)
-
-    def frames(self) -> List[Dict[str, Any]]:
-        """출력용 프레임 목록 (오래된 것부터).
-
-        각 dict 는 복사본이라, 이후 push 로 창이 바뀌어도 이미 내보낸 출력은 바뀌지 않는다.
-        """
-        return [dict(fr) for fr in self._frames]
-
-
 # ---------------------------------------------------------------------------
 # tracks
 # ---------------------------------------------------------------------------
-def select_output_tracks(features: Iterable[Any]) -> List[Any]:
-    """tracks 에 넣을 트랙을 고른다: 최신 프레임에 보인 트랙(status == "tracked") 전부.
+def track_record(tf: Any, config: Optional[OutputConfig] = None, ndigits: int = 2) -> Optional[Dict[str, Any]]:
+    """TrackFeatures 하나를 tracks 의 원소(8개 필드)로 바꾼다. 넘길 수 없는 트랙이면 None.
 
-    클래스·거리·경로·신뢰도로는 거르지 않는다. 그 판단은 위험도 파트가 한다.
-    잠깐 사라진(lost) 트랙은 넣지 않는다.
+    None 을 돌려주는 경우
+        - 합의한 클래스가 아님
+        - 거리를 알 수 없고 근사할 근거도 없음 (distance_m 은 필수)
+        - 접근 속도를 모르고 config.assumed_closing_mps 도 None 임
 
-    Args:
-        features: features.TrackFeatures 목록.
-
-    Returns:
-        track_id 오름차순 목록.
-    """
-    return sorted((f for f in features if f.status == "tracked"), key=lambda f: f.track_id)
-
-
-def track_record(tf: Any, ndigits: int = 2) -> Dict[str, Any]:
-    """TrackFeatures 하나를 위험도 파트용 9개 필드 dict 로 바꾼다.
-
-    필드
-        track_id          : 추적 ID (detections 의 track_id 와 같음)
-        class_name        : 최근 1초 동안 신뢰도 합이 가장 큰 클래스
-        confidence        : 최근 1초 검출 신뢰도 평균
-        distance_m        : 지금 거리(m), 추정 불가면 None
-        bearing_deg       : 지금 방위각(도). 0 = 정면, + 오른쪽, − 왼쪽
-        ttc_s             : 충돌까지 남은 시간(s). 다가오지 않으면 None
-        closing_speed_mps : 접근 속도(m/s). + 다가옴, − 멀어짐
-        path              : "in_path" / "entering" / "crossing" / "leaving" / "clear"
-        reliable          : 위 지표를 믿을 만한지 (TrackFeatures.reliable)
+    접근 속도를 모르는 트랙(처음 보인 프레임 등)은 config.assumed_closing_mps(기본 1.11, 정지한 물체로 가정)를 넣고
+    reliable 을 False 로 낸다.
 
     Args:
         tf: features.TrackFeatures.
-        ndigits: 실수 반올림 자리수 (기본 2).
+        config: 출력 설정. None 이면 기본값.
+        ndigits: 실수 반올림 자리수.
     """
+    cfg = config or OutputConfig()
+    name = output_class_name(tf.class_name)
+    if name not in {output_class_name(c) for c in cfg.class_names}:
+        return None
+    distance, bearing = round_or_none(tf.distance_m, ndigits), round_or_none(tf.bearing_deg, ndigits)
+    if distance is None or bearing is None:
+        return None
+    closing, reliable = round_or_none(tf.closing_speed_mps, ndigits), bool(tf.reliable)
+    if closing is None:
+        if cfg.assumed_closing_mps is None:
+            return None
+        closing, reliable = float(cfg.assumed_closing_mps), False
     return {
         "track_id": int(tf.track_id),
-        "class_name": tf.class_name,
-        "confidence": round_or_none(tf.confidence_mean, ndigits),
-        "distance_m": round_or_none(tf.distance_m, ndigits),
-        "bearing_deg": round_or_none(tf.bearing_deg, ndigits),
+        "class_name": name,
+        "distance_m": distance,
+        "closing_speed_mps": closing,
+        "bearing_deg": bearing,
         "ttc_s": round_or_none(tf.ttc_s, ndigits),
-        "closing_speed_mps": round_or_none(tf.closing_speed_mps, ndigits),
-        "path": tf.path,
-        "reliable": bool(tf.reliable),
+        "path": str(tf.path),
+        "reliable": reliable,
     }
 
 
+def track_records(features: Iterable[Any], config: Optional[OutputConfig] = None) -> List[Dict[str, Any]]:
+    """tracks 목록을 만든다: 최신 프레임에 보인 트랙(status == "tracked") 중 넘길 수 있는 것, track_id 오름차순."""
+    seen = sorted((f for f in features if f.status == "tracked"), key=lambda f: f.track_id)
+    return [r for r in (track_record(f, config) for f in seen) if r is not None]
+
+
 # ---------------------------------------------------------------------------
-# 전체 출력
+# tracking_data
 # ---------------------------------------------------------------------------
-def build_output(
-    frames: Sequence[Dict[str, Any]],
-    image_width: int,
-    image_height: int,
-    tracks: Sequence[Dict[str, Any]],
+def build_tracking_data(
+    frame_index: Optional[int],
+    timestamp: Optional[float],
+    tracks: Sequence[Dict[str, Any]] = (),
+    success: bool = True,
 ) -> Dict[str, Any]:
-    """정상 처리 결과를 출력 dict 로 묶는다.
+    """위험도 분석 파트로 넘길 tracking_data 를 만든다.
 
-    키 순서: frames, image_width, image_height, success, tracks (기존 형식 뒤에 tracks 추가).
+    Args:
+        frame_index: 최신 프레임 번호.
+        timestamp: 최신 프레임 촬영 시각(초).
+        tracks: track_records() 결과.
+        success: 추론 성공 여부. 실패한 프레임은 success = False, tracks = [] 이고 frames 는 그대로 채운다.
+
+    Returns:
+        {"success", "frames", "tracks"}. frame_index 나 timestamp 를 모르면 frames 는 빈 목록.
     """
-    return {
-        "frames": list(frames),
-        "image_width": int(image_width),
-        "image_height": int(image_height),
-        "success": True,
-        "tracks": list(tracks),
-    }
-
-
-def failure_output(image_width: int = 0, image_height: int = 0) -> Dict[str, Any]:
-    """처리 실패(이미지 없음, 검출기 오류 등) 시의 출력. 키는 정상 출력과 같고 success 만 False.
-
-    위험도 파트는 success 가 False 면 이번 결과를 쓰지 않고 이전 판단을 유지하거나 경고만 내면 된다.
-    """
-    return {
-        "frames": [],
-        "image_width": int(image_width),
-        "image_height": int(image_height),
-        "success": False,
-        "tracks": [],
-    }
-
-
-def to_jsonable(obj: Any) -> Any:
-    """출력 dict 를 json.dumps 할 수 있게 바꾼다 (로그·디버깅용, 원본은 바꾸지 않음).
-
-    - np.ndarray      → "<ndarray shape=(480, 640, 3) dtype=uint8>" 같은 요약 문자열
-    - numpy 스칼라    → 파이썬 숫자
-    - NaN, ±inf       → None
-    - tuple           → list
-    """
-    if isinstance(obj, dict):
-        return {k: to_jsonable(v) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple)):
-        return [to_jsonable(v) for v in obj]
-    if getattr(obj, "ndim", None) == 0 and hasattr(obj, "item"):
-        obj = obj.item()
-    elif hasattr(obj, "shape") and hasattr(obj, "dtype"):
-        return f"<ndarray shape={tuple(obj.shape)} dtype={obj.dtype}>"
-    if isinstance(obj, float) and not math.isfinite(obj):
-        return None
-    return obj
+    frames = []
+    if frame_index is not None and timestamp is not None:
+        frames.append({"frame_index": int(frame_index), "timestamp": float(timestamp)})
+    return {"success": bool(success), "frames": frames, "tracks": list(tracks) if success else []}

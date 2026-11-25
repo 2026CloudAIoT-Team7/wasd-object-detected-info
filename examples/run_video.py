@@ -13,13 +13,15 @@ run_video.py — PC 웹캠·카메라 스트림·동영상 파일로 전체 흐�
     별도 스레드가 카메라를 계속 읽어 가장 최근 프레임 하나만 남기고, 본 루프는 --fps(기본 10) 간격으로
     그 프레임을 처리한다. 처리가 느려도 밀린 프레임을 처리하지 않으므로 지연이 쌓이지 않고, 처리 간격이
     실제 시스템(ESP32 카메라 → 폰, 약 10 FPS)과 추적기 설정(TrackerConfig.frame_rate)에 맞는다.
-    timestamp 는 프레임을 받은 직후의 단조 시계(time.monotonic)라서 처리 시각이 아니라 촬영 시각에 가깝다.
+    timestamp 는 프레임을 받은 직후의 유닉스 시각(초)이다. 처리 시각이 아니라 촬영 시각에 가깝고,
+    시스템 시계를 중간에 고쳐도 거꾸로 가지 않도록 단조 시계에 시작할 때의 차이를 더해 만든다.
 
 동영상 파일
     모든 프레임을 순서대로 처리하고, timestamp 는 처리 속도와 상관없이 '영상 안의 시각'(프레임 번호 / FPS)이다.
 
 결과 화면 (--show, --save)
-    박스 색 = 경로 판정: 빨강 in_path, 주황 entering, 노랑 crossing, 파랑 leaving, 초록 clear, 회색 = ID 없음
+    박스 색 = 경로 판정: 빨강 in_path, 주황 entering, 노랑 crossing, 파랑 leaving, 초록 clear,
+    회색 = 위험도 분석 파트로 넘기지 않는 검출 (아직 ID 가 없거나 합의한 9종 클래스가 아님)
     가는 박스와 '?' = reliable False.  왼쪽 위 = 트랙별 지표와 reliable False 원인.
     흰 사다리꼴 = 진행 통로(좌우 ±0.6 m, 8 m 까지)를 카메라 높이·기울기로 바닥에 투영한 것.
     키: q / Esc = 종료,  Space = 일시정지·재개,  r = 추적 상태 초기화
@@ -28,13 +30,18 @@ run_video.py — PC 웹캠·카메라 스트림·동영상 파일로 전체 흐�
     카메라 각도를 영상 광류로 재서(motion.VisualRotationEstimator) 걸음 때문에 생기는 좌우·상하 흔들림을 뺀다.
     --no-stabilize 로 끄면 흔들림 보정 없이 계산한다 (판정 시간 필터는 그대로 동작).
 
-표준 출력에는 프레임마다 {"frame_index", "timestamp", "ms", "tracks"} 를 한 줄 JSON 으로 쓴다 (--quiet 로 끔).
-진행 상황 안내는 표준 오류로 쓴다.
+위험도 분석 파트 연동
+    hazard_evaluator 모듈을 불러올 수 있으면(저장소 루트에 hazard_evaluator.py 를 두거나 설치) HazardEvaluator 를
+    루프 밖에서 한 번만 만들고, 프레임마다 evaluate(tracking_data) 를 부른다. 없으면 tracking_data 만 출력한다.
+
+표준 출력에는 프레임마다 {"frame_index", "timestamp", "ms", "success", "tracks"} (평가했으면 "result" 도)를
+한 줄 JSON 으로 쓴다 (--quiet 로 끔). 진행 상황 안내는 표준 오류로 쓴다.
 """
 from __future__ import annotations
 
 import argparse
 import glob
+import importlib.util
 import json
 import logging
 import math
@@ -66,6 +73,7 @@ STREAM_PREFIXES = ("http://", "https://", "rtsp://", "rtmp://", "udp://", "tcp:/
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 KEY_ESC = 27
 MAX_PANEL_TRACKS = 8
+CLOCK_OFFSET = time.time() - time.monotonic()  # 단조 시계 → 유닉스 시각 (시작할 때 한 번만 잰다)
 
 PATH_COLORS = {  # BGR
     "in_path": (0, 0, 255),
@@ -177,7 +185,7 @@ class LatestFrameReader:
         """프레임을 받을 때마다 받은 시각과 함께 바꿔 넣는다. 읽기 실패(장치 분리, 스트림 끊김) 시 멈춘다."""
         while self._running:
             ok, frame = self._cap.read()
-            stamp = time.monotonic()
+            stamp = time.monotonic() + CLOCK_OFFSET
             with self._cond:
                 if ok:
                     self._frame, self._stamp = frame, stamp
@@ -333,12 +341,14 @@ def draw_corridor(img: Any, camera: CameraModel, corridor: CorridorConfig) -> No
 def draw_detection(img: Any, det: Dict[str, Any], track: Optional[Dict[str, Any]]) -> None:
     """검출 박스 하나와 짧은 라벨(ID, 클래스, 거리, TTC)을 그린다.
 
-    색은 경로 판정, 가는 선은 reliable False 이거나 track_id 가 없는 검출이다.
+    색은 경로 판정, 가는 선은 reliable False 이거나 위험도 분석 파트로 넘기지 않는 검출(track = None)이다.
     """
     x1, y1, x2, y2 = (round(float(v)) for v in det["bbox"])
     if track is None:
         color, thickness = UNTRACKED_COLOR, 1
         label = f'{det["class_name"]} {det["confidence"] or 0.0:.2f}'
+        if det["track_id"] is not None:
+            label = f'#{det["track_id"]} {label}'
     else:
         color = PATH_COLORS.get(track["path"], UNTRACKED_COLOR)
         thickness = 2 if track["reliable"] else 1
@@ -384,7 +394,7 @@ def draw_panel(img: Any, lines: List[Tuple[str, Optional[Tuple[int, int, int]]]]
 def draw_legend(img: Any) -> None:
     """왼쪽 아래에 경로 판정 색 범례를 그린다."""
     scale = 0.4
-    items = [*PATH_COLORS.items(), ("no id", UNTRACKED_COLOR)]
+    items = [*PATH_COLORS.items(), ("not sent", UNTRACKED_COLOR)]
     widths = [cv2.getTextSize(name, FONT, scale, 1)[0][0] for name, _ in items]
     y1 = img.shape[0] - 4
     roi = img[max(0, y1 - 18):y1, 4:min(img.shape[1], 8 + sum(widths) + 24 * len(items))]
@@ -404,17 +414,18 @@ def draw_banner(img: Any, text: str) -> None:
     cv2.putText(img, text, (x, y), FONT, 0.7, WHITE, 2, cv2.LINE_AA)
 
 
-def draw(img: Any, output: Dict[str, Any], pipeline: HazardPipeline, corridor: CorridorConfig, status: str) -> Any:
+def draw(img: Any, tracking_data: Dict[str, Any], pipeline: HazardPipeline, corridor: CorridorConfig,
+         status: str) -> Any:
     """최신 프레임 위에 통로, 검출 박스, 트랙 지표 패널, 범례를 그려 돌려준다."""
     if pipeline.camera is not None:
         draw_corridor(img, pipeline.camera, corridor)
-    tracks = {t["track_id"]: t for t in output["tracks"]}
+    tracks = {t["track_id"]: t for t in tracking_data["tracks"]}
     flags = {f.track_id: f.flags for f in pipeline.last_features}
-    for det in output["frames"][-1]["detections"] if output["frames"] else []:
+    for det in pipeline.last_detections:
         draw_detection(img, det, tracks.get(det["track_id"]))
     lines: List[Tuple[str, Optional[Tuple[int, int, int]]]] = [(f"{status} | tracks {len(tracks)}", None)]
     lines += [(track_text(t, flags.get(t["track_id"], ())), PATH_COLORS.get(t["path"], UNTRACKED_COLOR))
-              for t in output["tracks"][:MAX_PANEL_TRACKS]]
+              for t in tracking_data["tracks"][:MAX_PANEL_TRACKS]]
     if len(tracks) > MAX_PANEL_TRACKS:
         lines.append((f"... +{len(tracks) - MAX_PANEL_TRACKS}", None))
     draw_panel(img, lines)
@@ -504,6 +515,24 @@ def open_writer(path: str, fps: float, frame: Any) -> Any:
 
 
 # ---------------------------------------------------------------------------
+# 위험도 분석 파트
+# ---------------------------------------------------------------------------
+def load_evaluator() -> Any:
+    """위험도 분석 파트의 HazardEvaluator 를 만든다 (프로그램에서 한 번만 부른다). 모듈이 없으면 None.
+
+    프레임마다 새로 만들면 feedback_id 번호가 매번 0001 로 돌아가므로 루프 밖에서 만들어 계속 쓴다.
+    모듈은 있는데 그 안에서 오류가 나면 숨기지 않고 그대로 보여 준다.
+    """
+    if importlib.util.find_spec("hazard_evaluator") is None:
+        log("hazard_evaluator 모듈이 없어 위험도 평가는 건너뜁니다 (tracking_data 만 출력)")
+        return None
+    from hazard_evaluator import HazardEvaluator
+
+    log("위험도 분석 파트(HazardEvaluator) 연결")
+    return HazardEvaluator()
+
+
+# ---------------------------------------------------------------------------
 # 실행
 # ---------------------------------------------------------------------------
 def run(args: argparse.Namespace, source: VideoSource) -> None:
@@ -534,6 +563,7 @@ def run(args: argparse.Namespace, source: VideoSource) -> None:
     log("걸음 흔들림 보정: " + ("끔" if rotation_source is None else "켬 (영상 광류로 카메라 각도 추정)"))
     if args.show:
         log("키: q/Esc 종료, Space 일시정지·재개, r 추적 상태 초기화")
+    evaluator = load_evaluator()  # 루프 밖에서 한 번만
 
     keys = WindowKeys() if args.show else None
     meter = RateMeter()
@@ -550,13 +580,16 @@ def run(args: argparse.Namespace, source: VideoSource) -> None:
                 break
             frame, timestamp = item
             t0 = time.perf_counter()
-            output = pipeline.process_image(frame, timestamp, frame_index=index)
+            tracking_data = pipeline.process_image(frame, timestamp, frame_index=index)
             elapsed_ms = (time.perf_counter() - t0) * 1e3
+            result = None if evaluator is None else evaluator.evaluate(tracking_data)
             rate = meter.tick()
             if not args.quiet:
-                print(json.dumps({"frame_index": index, "timestamp": round(timestamp, 3),
-                                  "ms": round(elapsed_ms, 1), "tracks": output["tracks"]},
-                                 ensure_ascii=False), flush=True)
+                line = {"frame_index": index, "timestamp": round(timestamp, 3), "ms": round(elapsed_ms, 1),
+                        "success": tracking_data["success"], "tracks": tracking_data["tracks"]}
+                if evaluator is not None:
+                    line["result"] = result
+                print(json.dumps(line, ensure_ascii=False, default=str), flush=True)
             index += 1
 
             view = None
@@ -567,7 +600,8 @@ def run(args: argparse.Namespace, source: VideoSource) -> None:
                     status = f"t={timestamp:.1f}s"
                 turn = next((f.turn_rate_dps for f in pipeline.last_features if f.turn_rate_dps is not None), None)
                 extra = "" if turn is None else f" | turn {turn:+.0f}deg/s"
-                view = draw(frame.copy(), output, pipeline, corridor, f"{status} | proc {elapsed_ms:.0f} ms{extra}")
+                view = draw(frame.copy(), tracking_data, pipeline, corridor,
+                            f"{status} | proc {elapsed_ms:.0f} ms{extra}")
                 if args.save:
                     if writer is None:
                         writer = open_writer(args.save, source.fps, view)

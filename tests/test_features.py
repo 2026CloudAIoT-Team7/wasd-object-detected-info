@@ -145,11 +145,29 @@ def test_small_bbox_disables_ttc():
 
 def test_unknown_class_without_distance_uses_center_band():
     ex = HazardFeatureExtractor(CAM)
-    for k in range(3):   # 사전정보 없는 클래스 + 하단 잘림 → 거리 추정 불가
-        feats = ex.update(k, k * 0.1, [det(4, [280, 300, 360, 480], cls="mystery")])
+    for k in range(3):   # 실제 크기를 모르고 바닥에도 닿지 않는 클래스 → 거리를 알 근거가 없음
+        feats = ex.update(k, k * 0.1, [det(4, [280, 100, 360, 180], cls="traffic light")])
     tr = by_id(feats, 4)
     assert tr.distance_m is None and "no_distance" in tr.flags and not tr.reliable
+    assert tr.path == "in_path"
+
+
+def test_bottom_cut_object_gets_upper_bound_distance():
+    ex = HazardFeatureExtractor(CAM)
+    for k in range(3):   # 실제 크기를 모르는 클래스 + 하단 잘림 → 화면 맨 아래 바닥(약 1.9 m)보다 가깝다는 것만 안다
+        feats = ex.update(k, k * 0.1, [det(4, [280, 300, 360, 480], cls="mystery")])
+    tr = by_id(feats, 4)
+    assert tr.distance_m == pytest.approx(1.88, abs=0.03) and tr.distance_source == "near_bound"
+    assert "approx_distance" in tr.flags and not tr.reliable
     assert tr.path == "in_path" and tr.category == "unknown"
+
+
+def test_bottom_cut_object_on_the_side_stays_clear():
+    ex = HazardFeatureExtractor(CAM)
+    for k in range(4):   # 화면 오른쪽 아래 구석에 잘린 물체: 근사 거리가 있어도 통로 안으로 보지 않는다
+        feats = ex.update(k, k * 0.1, [det(4, [520, 300, 640, 480], cls="car")])
+    tr = by_id(feats, 4)
+    assert tr.distance_m is not None and tr.path == "clear"
 
 
 def test_low_confidence_flag():
