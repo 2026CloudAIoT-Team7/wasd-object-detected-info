@@ -22,20 +22,26 @@ run_video.py — PC 웹캠·카메라 스트림·동영상 파일로 전체 흐�
 결과 화면 (--show, --save)
     박스 색 = 경로 판정: 빨강 in_path, 주황 entering, 노랑 crossing, 파랑 leaving, 초록 clear,
     회색 = 위험도 분석 파트로 넘기지 않는 검출 (아직 ID 가 없거나 합의한 9종 클래스가 아님)
+    박스 라벨에 카메라 움직임을 보정한 물체 상태(moving, stationary, unknown)를 표시한다.
+    추적 ID를 아직 받지 못한 검출은 untracked로 표시한다.
+    --recover-motion을 켜면 복구 후보를 자주색으로 그린다. observed는 검출 좌표, propagated는 이어 추정한 좌표다.
+    --moving-only는 이동으로 판정된 박스만 원본 화면에 그린다.
     가는 박스와 '?' = reliable False.  왼쪽 위 = 트랙별 지표와 reliable False 원인.
     흰 사다리꼴 = 진행 통로(좌우 ±0.6 m, 8 m 까지)를 카메라 높이·기울기로 바닥에 투영한 것.
     키: q / Esc = 종료,  Space = 일시정지·재개,  r = 추적 상태 초기화
 
 걸음 흔들림 보정
     카메라 각도를 영상 광류로 재서(motion.VisualRotationEstimator) 걸음 때문에 생기는 좌우·상하 흔들림을 뺀다.
-    --no-stabilize 로 끄면 흔들림 보정 없이 계산한다 (판정 시간 필터는 그대로 동작).
+    --no-stabilize 는 경로 계산의 걸음 흔들림 보정을 끈다. --no-motion-labels 는 물체 움직임 판정을 끈다.
 
 위험도 분석 파트 연동
     hazard_evaluator 모듈을 불러올 수 있으면(저장소 루트에 hazard_evaluator.py 를 두거나 설치) HazardEvaluator 를
     루프 밖에서 한 번만 만들고, 프레임마다 evaluate(tracking_data) 를 부른다. 없으면 tracking_data 만 출력한다.
 
 표준 출력에는 프레임마다 {"frame_index", "timestamp", "ms", "success", "tracks"} (평가했으면 "result" 도)를
-한 줄 JSON 으로 쓴다 (--quiet 로 끔). 진행 상황 안내는 표준 오류로 쓴다.
+한 줄 JSON 으로 쓴다 (--quiet 로 끔). 움직임 판정을 켜면 각 트랙에 motion_state 를 함께 출력한다.
+--recover-motion을 켜면 recovered_movements에 복구 후보를 함께 출력한다.
+진행 상황 안내는 표준 오류로 쓴다.
 """
 from __future__ import annotations
 
@@ -83,6 +89,8 @@ PATH_COLORS = {  # BGR
     "clear": (0, 200, 0),
 }
 UNTRACKED_COLOR = (160, 160, 160)
+RECOVERY_COLOR = (219, 98, 211)
+MOTION_COLOR = (57, 146, 255)
 CORRIDOR_COLOR = (235, 235, 235)
 WHITE = (255, 255, 255)
 
@@ -104,7 +112,10 @@ def parse_args() -> argparse.Namespace:
                    help="웹캠에 요청할 해상도 (기본 640 480 = ESP32 VGA). 0 0 이면 카메라 기본값")
     p.add_argument("--show", action="store_true", help="결과 화면 표시 (q 또는 Esc 로 종료)")
     p.add_argument("--save", metavar="PATH", help="결과 화면을 동영상으로 저장 (예: out.mp4)")
-    p.add_argument("--no-stabilize", action="store_true", help="걸음 흔들림 보정을 끈다 (영상 광류를 쓰지 않음)")
+    p.add_argument("--no-stabilize", action="store_true", help="경로 계산의 걸음 흔들림 보정을 끈다")
+    p.add_argument("--no-motion-labels", action="store_true", help="물체 움직임 판정과 라벨을 끈다")
+    p.add_argument("--recover-motion", action="store_true", help="놓친 움직임 후보의 보조 복구와 출력을 켠다")
+    p.add_argument("--moving-only", action="store_true", help="영상에는 moving 박스만 표시한다")
     p.add_argument("--quiet", action="store_true", help="프레임마다 출력하는 JSON 을 끈다")
     p.add_argument("--max-frames", type=int, default=0, help="이 프레임 수만큼만 처리 (0 = 끝까지)")
     args = p.parse_args()
@@ -339,7 +350,7 @@ def draw_corridor(img: Any, camera: CameraModel, corridor: CorridorConfig) -> No
 
 
 def draw_detection(img: Any, det: Dict[str, Any], track: Optional[Dict[str, Any]]) -> None:
-    """검출 박스 하나와 짧은 라벨(ID, 클래스, 거리, TTC)을 그린다.
+    """검출 박스 하나와 라벨(ID, 클래스, 움직임 상태, 거리, TTC)을 그린다.
 
     색은 경로 판정, 가는 선은 reliable False 이거나 위험도 분석 파트로 넘기지 않는 검출(track = None)이다.
     """
@@ -356,8 +367,33 @@ def draw_detection(img: Any, det: Dict[str, Any], track: Optional[Dict[str, Any]
                  f'{fmt(track["distance_m"], "m")} {fmt(track["ttc_s"], "s")}')
         if not track["reliable"]:
             label += " ?"
+    motion_state = det.get("motion_state")
+    if motion_state is not None:
+        label += f" [{motion_state if det['track_id'] is not None else 'untracked'}]"
     cv2.rectangle(img, (x1, y1), (x2, y2), color, thickness)
     put_label(img, label, x1, y1, color)
+
+
+def draw_recovered_movement(img: Any, record: Dict[str, Any]) -> None:
+    """검출에 기반한 복구는 실선으로, 이어 추정한 복구는 점선으로 그린다."""
+    x1, y1, x2, y2 = (round(float(v)) for v in record["bbox"])
+    observed = record["observed"]
+    if observed:
+        cv2.rectangle(img, (x1, y1), (x2, y2), RECOVERY_COLOR, 2)
+    else:
+        for x in range(x1, x2, 12):
+            end = min(x2, x + 6)
+            cv2.line(img, (x, y1), (end, y1), RECOVERY_COLOR, 1)
+            cv2.line(img, (x, y2), (end, y2), RECOVERY_COLOR, 1)
+        for y in range(y1, y2, 12):
+            end = min(y2, y + 6)
+            cv2.line(img, (x1, y), (x1, end), RECOVERY_COLOR, 1)
+            cv2.line(img, (x2, y), (x2, end), RECOVERY_COLOR, 1)
+    source = "observed" if observed else "propagated"
+    if record.get("motion_evidence") == "dense":
+        source += ", dense"
+    label = f'R{record["motion_recovery_id"]} {record["class_name"]} [moving, {source}]'
+    put_label(img, label, x1, y1, RECOVERY_COLOR)
 
 
 def track_text(track: Dict[str, Any], flags: Sequence[str]) -> str:
@@ -423,6 +459,8 @@ def draw(img: Any, tracking_data: Dict[str, Any], pipeline: HazardPipeline, corr
     flags = {f.track_id: f.flags for f in pipeline.last_features}
     for det in pipeline.last_detections:
         draw_detection(img, det, tracks.get(det["track_id"]))
+    for record in pipeline.last_recovered_movements:
+        draw_recovered_movement(img, record)
     lines: List[Tuple[str, Optional[Tuple[int, int, int]]]] = [(f"{status} | tracks {len(tracks)}", None)]
     lines += [(track_text(t, flags.get(t["track_id"], ())), PATH_COLORS.get(t["path"], UNTRACKED_COLOR))
               for t in tracking_data["tracks"][:MAX_PANEL_TRACKS]]
@@ -430,6 +468,19 @@ def draw(img: Any, tracking_data: Dict[str, Any], pipeline: HazardPipeline, corr
         lines.append((f"... +{len(tracks) - MAX_PANEL_TRACKS}", None))
     draw_panel(img, lines)
     draw_legend(img)
+    return img
+
+
+def draw_moving(img: Any, pipeline: HazardPipeline) -> Any:
+    """원본 프레임 위에 이동 판정과 복구 박스만 그린다."""
+    for det in pipeline.last_detections:
+        if det.get("motion_state") != "moving" or det["track_id"] is None:
+            continue
+        x1, y1, x2, y2 = (round(float(v)) for v in det["bbox"])
+        cv2.rectangle(img, (x1, y1), (x2, y2), MOTION_COLOR, 2)
+        put_label(img, f'#{det["track_id"]} {det["class_name"]} moving', x1, y1, MOTION_COLOR)
+    for record in pipeline.last_recovered_movements:
+        draw_recovered_movement(img, record)
     return img
 
 
@@ -554,7 +605,9 @@ def run(args: argparse.Namespace, source: VideoSource) -> None:
     detector = UltralyticsDetector(DetectorConfig(model_path=args.model, imgsz=tuple(args.imgsz), conf=args.conf))
     rotation_source = None if args.no_stabilize else VisualRotationEstimator(camera)
     pipeline = HazardPipeline(detector=detector, camera=camera, corridor=corridor,
-                              tracker=TrackerConfig(frame_rate=source.fps), rotation_source=rotation_source)
+                              tracker=TrackerConfig(frame_rate=source.fps), rotation_source=rotation_source,
+                              enable_motion_labels=not args.no_motion_labels,
+                              enable_motion_recovery=args.recover_motion)
     t0 = time.perf_counter()
     detector(first[0])  # 첫 추론은 모델 준비 때문에 느리므로 미리 한 번 돌려 둔다 (결과는 버림)
     log(f"검출기: {args.model} (입력 {args.imgsz[0]}x{args.imgsz[1]}, 신뢰도 >= {args.conf:g}), "
@@ -585,8 +638,16 @@ def run(args: argparse.Namespace, source: VideoSource) -> None:
             result = None if evaluator is None else evaluator.evaluate(tracking_data)
             rate = meter.tick()
             if not args.quiet:
+                tracks = tracking_data["tracks"]
+                if not args.no_motion_labels:
+                    motion_by_id = {det["track_id"]: det.get("motion_state", "unknown")
+                                    for det in pipeline.last_detections}
+                    tracks = [dict(track, motion_state=motion_by_id.get(track["track_id"], "unknown"))
+                              for track in tracks]
                 line = {"frame_index": index, "timestamp": round(timestamp, 3), "ms": round(elapsed_ms, 1),
-                        "success": tracking_data["success"], "tracks": tracking_data["tracks"]}
+                        "success": tracking_data["success"], "tracks": tracks}
+                if args.recover_motion:
+                    line["recovered_movements"] = pipeline.last_recovered_movements
                 if evaluator is not None:
                     line["result"] = result
                 print(json.dumps(line, ensure_ascii=False, default=str), flush=True)
@@ -594,14 +655,17 @@ def run(args: argparse.Namespace, source: VideoSource) -> None:
 
             view = None
             if args.show or args.save:
-                if source.live:
-                    status = f"{'-' if rate is None else format(rate, '.1f')}/{source.fps:g} FPS"
+                if args.moving_only:
+                    view = draw_moving(frame.copy(), pipeline)
                 else:
-                    status = f"t={timestamp:.1f}s"
-                turn = next((f.turn_rate_dps for f in pipeline.last_features if f.turn_rate_dps is not None), None)
-                extra = "" if turn is None else f" | turn {turn:+.0f}deg/s"
-                view = draw(frame.copy(), tracking_data, pipeline, corridor,
-                            f"{status} | proc {elapsed_ms:.0f} ms{extra}")
+                    if source.live:
+                        status = f"{'-' if rate is None else format(rate, '.1f')}/{source.fps:g} FPS"
+                    else:
+                        status = f"t={timestamp:.1f}s"
+                    turn = next((f.turn_rate_dps for f in pipeline.last_features if f.turn_rate_dps is not None), None)
+                    extra = "" if turn is None else f" | turn {turn:+.0f}deg/s"
+                    view = draw(frame.copy(), tracking_data, pipeline, corridor,
+                                f"{status} | proc {elapsed_ms:.0f} ms{extra}")
                 if args.save:
                     if writer is None:
                         writer = open_writer(args.save, source.fps, view)

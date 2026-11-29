@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 
 from .config import (
     CameraModel,
@@ -38,7 +38,7 @@ from .config import (
     PathFilterConfig,
     TrackerConfig,
 )
-from .detector import ClassNames, as_detections, to_tracker_inputs
+from .detector import ClassNames, Detection, as_detections, to_tracker_inputs
 from .features import HazardFeatureExtractor, TrackFeatures
 from .output import build_tracking_data, detection_record, track_records
 from .stabilize import CameraRotation
@@ -50,6 +50,20 @@ logger = logging.getLogger(__name__)
 Detector = Callable[[Any], Any]
 # 카메라 각도 출처: (이미지, 물체 bbox 목록) → CameraRotation. motion.VisualRotationEstimator 나 IMU 를 감싼 함수.
 RotationSource = Callable[[Any, List[Any]], CameraRotation]
+
+
+class MotionClassifier(Protocol):
+    """영상과 같은 프레임의 추적 검출로 물체의 이동 상태를 구한다."""
+
+    def reset(self) -> None:
+        """이전 표본을 지운다."""
+        ...
+
+    def update(
+        self, image: Any, timestamp: float, camera: CameraModel, detections: Sequence[Detection],
+    ) -> Dict[int, str]:
+        """판정할 수 있는 트랙의 이동 상태를 반환한다."""
+        ...
 
 
 class HazardPipeline:
@@ -64,7 +78,8 @@ class HazardPipeline:
         tracking_data = pipeline.process_detections(nx6_array, capture_time, 640, 480)
 
     tracking_data 에 없는 값은 디버깅·화면 표시용으로 따로 볼 수 있다.
-        last_detections : 최신 프레임의 검출 dict 목록 (bbox, 신뢰도, track_id)
+        last_detections : 최신 프레임의 검출 dict 목록 (bbox, 신뢰도, track_id, 선택적으로 motion_state)
+        last_recovered_movements : 복구 옵션에서 얻은 최신 움직임 후보 목록
         last_features   : 최신 프레임의 TrackFeatures 목록 (모든 클래스, 잠깐 사라진 트랙 포함)
     """
 
@@ -81,6 +96,10 @@ class HazardPipeline:
         rotation_source: Optional[RotationSource] = None,
         gait: Optional[GaitConfig] = None,
         path_filter: Optional[PathFilterConfig] = None,
+        enable_motion_labels: bool = False,
+        *,
+        motion_classifier: Optional[MotionClassifier] = None,
+        enable_motion_recovery: bool = False,
     ) -> None:
         """구성 요소를 만든다. 카메라 모델과 특징 추출기는 첫 프레임의 해상도를 보고 만든다.
 
@@ -98,6 +117,9 @@ class HazardPipeline:
                 None 이면 흔들림 보정 없이 계산한다 (IMU 나 motion.VisualRotationEstimator 를 넣는다).
             gait: 걷는 방향 추정 설정 (rotation_source 가 있을 때만 쓰임).
             path_filter: 판정 시간 필터 설정.
+            enable_motion_labels: OpenCV로 여러 프레임을 비교해 last_detections에 motion_state를 붙인다.
+            motion_classifier: 직접 지정할 분류기. 지정하면 움직임 판정을 켠다.
+            enable_motion_recovery: 검출에서 놓친 움직임 후보를 last_recovered_movements에 기록한다.
         """
         self.detector = detector
         self.camera_template = camera
@@ -109,12 +131,24 @@ class HazardPipeline:
         self.rotation_source = rotation_source
         self.gait_config = gait
         self.path_filter_config = path_filter
+        self._emit_motion_labels = enable_motion_labels or motion_classifier is not None
+        self._motion_classifier = motion_classifier
+        if (enable_motion_labels or enable_motion_recovery) and motion_classifier is None:
+            from .multi_frame_motion import MultiFrameMotionClassifier
+
+            self._motion_classifier = MultiFrameMotionClassifier()
+        self._motion_recovery = None
+        if enable_motion_recovery:
+            from .motion_recovery import MotionRecovery
+
+            self._motion_recovery = MotionRecovery()
         self._last_rotation: Optional[CameraRotation] = None
         self.tracker = ByteTracker(tracker)
         self.camera: Optional[CameraModel] = None
         self.extractor: Optional[HazardFeatureExtractor] = None
         self.last_features: List[TrackFeatures] = []
         self.last_detections: List[Dict[str, Any]] = []
+        self.last_recovered_movements: List[Dict[str, Any]] = []
         self._last_timestamp: Optional[float] = None
         self._next_frame_index = 0
 
@@ -131,12 +165,21 @@ class HazardPipeline:
             self.extractor.reset()
         if self.rotation_source is not None and hasattr(self.rotation_source, "reset"):
             self.rotation_source.reset()
+        if self._motion_classifier is not None:
+            self._motion_classifier.reset()
+        self._clear_recovered_movements()
         self._last_rotation = None
         self.last_features = []
         self.last_detections = []
         self._last_timestamp = None
         if restart_frame_index:
             self._next_frame_index = 0
+
+    def _clear_recovered_movements(self) -> None:
+        """복구 기록과 화면에 남은 후보를 지운다."""
+        self.last_recovered_movements = []
+        if self._motion_recovery is not None:
+            self._motion_recovery.reset()
 
     def _ensure_camera(self, image_width: int, image_height: int) -> None:
         """프레임 해상도에 맞는 카메라 모델과 특징 추출기를 준비한다.
@@ -239,12 +282,15 @@ class HazardPipeline:
             except Exception:  # 각도 추정 실패가 판정 전체를 멈추지 않게 흔들림 보정만 생략한다
                 logger.exception("rotation source failed")
         return self.process_detections(raw, timestamp, width, height, frame_index=frame_index,
-                                       camera_rotation=rotation)
+                                       camera_rotation=rotation, image=image)
 
     def _failed(self, frame_index: int, timestamp: float) -> Dict[str, Any]:
         """처리에 실패한 프레임의 tracking_data. 지난 프레임의 결과가 화면 표시에 남지 않도록 디버깅용 값도 비운다."""
         self.last_detections = []
         self.last_features = []
+        if self._motion_classifier is not None:
+            self._motion_classifier.reset()
+        self._clear_recovered_movements()
         return build_tracking_data(frame_index, timestamp, success=False)
 
     def process_detections(
@@ -256,6 +302,8 @@ class HazardPipeline:
         frame_index: Optional[int] = None,
         run_tracker: bool = True,
         camera_rotation: Optional[CameraRotation] = None,
+        *,
+        image: Any = None,
     ) -> Dict[str, Any]:
         """한 프레임의 검출 결과를 받아 추적·지표 계산·tracking_data 만들기를 한다.
 
@@ -276,6 +324,7 @@ class HazardPipeline:
             frame_index: 프레임 번호. None 이면 내부 카운터.
             run_tracker: 추적기를 돌릴지.
             camera_rotation: 이 프레임의 카메라 각도 (rotation_source 를 쓰지 않고 직접 줄 때, 예: 폰 IMU).
+            image: 검출에 사용한 원본 BGR 또는 흑백 영상. 움직임 판정이나 복구가 켜져 있을 때 쓰인다.
 
         Returns:
             tracking_data (output 모듈 설명 참고).
@@ -299,6 +348,24 @@ class HazardPipeline:
         min_conf = self.output_config.min_untracked_conf
         self.last_detections = [detection_record(d) for d in dets
                                 if d.track_id is not None or d.confidence >= min_conf]
+        states: Dict[int, str] = {}
+        if self._motion_classifier is not None and self.camera is not None:
+            try:
+                states = self._motion_classifier.update(image, timestamp, self.camera, dets)
+            except Exception:  # 움직임 판정이 실패해도 영상과 위험 지표는 처리한다
+                logger.exception("motion classification failed")
+                self._motion_classifier.reset()
+        if self._emit_motion_labels:
+            for record in self.last_detections:
+                record["motion_state"] = states.get(record["track_id"], "unknown")
+        if self._motion_recovery is not None and self.camera is not None:
+            try:
+                self.last_recovered_movements = self._motion_recovery.update(
+                    image, timestamp, self.camera, dets, states,
+                )
+            except Exception:  # 복구는 프레임별 보조 결과로만 쓰인다
+                logger.exception("motion recovery failed")
+                self._clear_recovered_movements()
         return build_tracking_data(frame_index, timestamp, track_records(features, self.output_config))
 
     def process_window(self, window: Mapping[str, Any], run_tracker: bool = False) -> Dict[str, Any]:
@@ -320,6 +387,7 @@ class HazardPipeline:
         frames = list(window.get("frames") or [])
         if not window.get("success", True) or not frames or width <= 0 or height <= 0:
             last = frames[-1] if frames else {}
+            self._clear_recovered_movements()
             return build_tracking_data(last.get("frame_index"), last.get("timestamp"), success=False)
         self.reset()
         tracking_data: Dict[str, Any] = {}

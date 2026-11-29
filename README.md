@@ -20,13 +20,16 @@ object_detected_info/
 ├── features.py    트랙별 위험 지표 계산 (TTC, 거리, 방위각, 접근 속도, 경로 판정, 품질 플래그)
 ├── stabilize.py   걸음 흔들림을 뺀 걷는 방향 추정(칼만 필터), 판정 시간 필터 (numpy만 사용)
 ├── motion.py      영상 광류로 카메라 회전을 재는 선택 모듈 (opencv 필요, IMU가 있으면 쓰지 않음)
+├── multi_frame_motion.py  배경 기하와 물체 특징점으로 이동 상태를 구하는 모듈 (OpenCV 필요)
+├── dense_motion.py  카메라 움직임을 보정한 뒤 움직이는 영상 영역 추정
+├── motion_recovery.py  검출과 추적이 잠깐 끊긴 이동 물체 복구
 ├── output.py      위험도 분석 파트로 넘길 tracking_data 만들기
 └── pipeline.py    검출 → 추적 → 지표 → 출력을 프레임마다 묶어 실행하는 HazardPipeline (회전 출처 연결)
 examples/
 ├── example_window.py  예시 3프레임으로 tracking_data 형식 확인
 └── run_video.py       PC 웹캠·카메라 스트림·동영상으로 전체 흐름 시험 (ultralytics, opencv-python 필요)
                        hazard_evaluator 모듈이 있으면 위험도 평가까지 이어서 실행
-tests/                 시험 145개 (핀홀 카메라 투영 시뮬레이션으로 정답과 비교)
+tests/                 핀홀 카메라 투영 시뮬레이션 등의 자동 시험
 ```
 
 모든 함수에 한국어 docstring으로 역할, 계산식, 인자, 반환값을 적어 두었습니다.
@@ -183,9 +186,9 @@ while True:
 ## 사용법
 
 ```bash
-pip install -r requirements.txt            # numpy (필수), scipy (선택), pytest
-python examples/example_window.py          # 예시 3프레임 → tracking_data 확인 (--debug: 트랙별 전체 지표)
-python -m pytest                           # 시험 실행
+uv sync                                   # Python 3.12 환경에 PC 영상 예제와 테스트 의존성 설치
+uv run python examples/example_window.py    # 예시 3프레임 → tracking_data 확인 (--debug: 트랙별 전체 지표)
+uv run pytest                             # 시험 실행
 ```
 
 웹캠·동영상으로 YOLO 검출까지 시험하는 방법은 아래 'PC 웹캠·동영상으로 시험'을 참고하세요.
@@ -211,25 +214,30 @@ tracking_data = pipeline.process_detections(nx6_array, capture_time, 640, 480)
 
 ### PC 웹캠·동영상으로 시험
 
-NVIDIA GPU가 없는 노트북 기준입니다. 저장소 루트에서 처음 한 번 가상환경을 만듭니다.
+저장소 루트에서 `uv sync`를 실행하면 `.venv`에 YOLO, OpenCV, SciPy, pytest가 설치됩니다.
+Linux와 Windows에서는 CPU용 PyTorch를 설치합니다.
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu   # CPU 전용 PyTorch (CUDA판보다 훨씬 작음)
-pip install -r requirements.txt ultralytics                                     # opencv-python 도 함께 설치됨
+uv sync
 ```
 
-실행 (`yolo26n.pt`는 처음 실행할 때 ultralytics가 내려받습니다):
+`yolo26n.pt`는 처음 실행할 때 ultralytics가 내려받습니다.
 
 ```bash
-source .venv/bin/activate
-python examples/run_video.py --source 0 --show                          # 노트북 웹캠
-python examples/run_video.py --source 0 --show --height 1.0 --pitch 0   # 책상 위 노트북 (카메라 높이 약 1 m, 정면)
-python examples/run_video.py --source http://192.168.0.10:8080/video --show   # 스마트폰 IP 카메라 앱, ESP32-CAM 스트림
-python examples/run_video.py --source walk.mp4 --show --save out.mp4    # 동영상 파일, 결과 영상 저장
+uv run python examples/run_video.py --source 0 --show                          # 노트북 웹캠
+uv run python examples/run_video.py --source 0 --show --height 1.0 --pitch 0   # 책상 위 노트북 (카메라 높이 약 1 m, 정면)
+uv run python examples/run_video.py --source http://192.168.0.10:8080/video --show   # 스마트폰 IP 카메라 앱, ESP32-CAM 스트림
+uv run python examples/run_video.py --source walk.mp4 --show --save out.mp4    # 동영상 파일, 결과 영상 저장
 ```
 
+- 박스와 JSON 트랙에 `moving`, `stationary`, `unknown`을 표시합니다. 최대 세 개의 과거 표본과 현재 프레임 사이에서
+  배경점과 물체 박스 내부의 여러 점을 광류로 추적합니다. 배경에 맞춘 에피폴라 기하와 영상 변환으로 카메라 움직임을 반영하고,
+  지면을 추정할 수 있으면 접지점과 물체 내부 광류를 함께 비교해 정면 접근을 확인합니다. 보행자는 약 0.85초 이내의 추가 표본에서
+  몸통을 기준으로 다리의 움직임을 비교합니다. 약한 이동 근거는 0.46초 안에서 세 번, 강한 근거는 0.36초 안에서 두 번 확인합니다.
+  근거가 잠깐 빠지면 `moving`은 최대 0.40초, `stationary`는 최대 0.24초 유지하며, 추적이 끊어지면 다시 판정합니다.
+  움직임 라벨은 `--no-motion-labels`로 끌 수 있습니다.
+- 잘린 박스도 내부 특징점이 충분하면 사용할 수 있습니다. 처음 보인 물체, 추적이 끊긴 물체, 특징점이 적거나 판정이 서로
+  다른 물체는 `unknown`으로 표시합니다. 카메라와 나란히 움직이는 물체는 단안 영상에서 구분하기 어려울 수 있습니다.
 - 웹캠·스트림은 별도 스레드가 가장 최근 프레임만 남기고 `--fps`(기본 10) 간격으로 처리합니다.
   처리 간격을 실제 시스템(ESP32 → 폰, 약 10 FPS)에 맞추고, 처리가 늦어도 지연이 쌓이지 않게 하기 위해서입니다.
 - 결과 화면의 박스 색은 경로 판정입니다: 빨강 `in_path`, 주황 `entering`, 노랑 `crossing`, 파랑 `leaving`, 초록 `clear`, 회색은 위험도 분석 파트로 넘기지 않는 검출(ID 없음 또는 합의한 9종이 아님).
@@ -238,9 +246,32 @@ python examples/run_video.py --source walk.mp4 --show --save out.mp4    # 동영
 - 키: `q`/`Esc` 종료, `Space` 일시정지, `r` 추적 초기화. 터미널에는 프레임마다 `tracks`(평가했으면 `result`도)를 한 줄 JSON으로 출력합니다 (`--quiet`로 끔).
 - 거리는 몸 전체(머리~발)가 보여야 제대로 나옵니다. 노트북 바로 앞에 앉아 있으면 bbox 아래쪽이 화면에 잘려 근사값(`reliable=False`)이 됩니다.
   2~5 m 떨어진 곳에서 카메라 쪽으로 걸어오면 TTC·거리·`in_path`를 확인할 수 있습니다.
+
+라이브러리에서 움직임 라벨을 쓰려면 `HazardPipeline(enable_motion_labels=True, ...)`로 만들고 `process_image`에 원본 프레임을 넘깁니다.
+검출 결과를 따로 받는 경우 `process_detections(..., image=bgr_image)`에 같은 프레임을 함께 넘깁니다. 결과는
+`pipeline.last_detections`의 `motion_state`입니다. `HazardEvaluator`에 전달되는 `tracking_data`는 기존 8개 트랙 필드를 사용합니다.
 - 영상은 좌우 반전하지 않습니다. 방위각 +는 카메라 기준 오른쪽이라, 카메라를 마주 본 사람에게는 왼쪽입니다.
 - `영상 소스를 열 수 없습니다`와 함께 `/dev/video*`가 없다고 나오면 운영체제가 카메라를 인식하지 못한 것입니다.
   최근 노트북의 MIPI 카메라(Intel IPU6 등)는 별도 드라이버가 필요하니 USB 웹캠, 스마트폰 IP 카메라 앱, 동영상 파일로 시험하세요.
+
+### 이동 물체만 표시하고 짧은 검출 누락 복구
+
+```bash
+uv run python examples/run_video.py --source walk.mp4 --imgsz 480 640 \
+  --recover-motion --moving-only --save walk-fusion-moving-only.mp4
+```
+
+`--moving-only`는 전체 영상에 `moving`으로 판정된 트랙과 복구된 이동 물체의 박스만 표시합니다.
+
+`--recover-motion`은 약한 이륜차 검출과 이미 `moving`으로 확인된 트랙을 광류로 이어 봅니다. 이륜차 바로 위의 탑승자 검출도
+위치가 일치할 때 후보에 사용합니다. 검출이 빠진 프레임에서는 왕복 광류로 검증된 특징점이 있을 때만 박스를 이어 쓰며,
+마지막 검출과의 간격이 0.20초를 넘으면 종료합니다. 복구된 박스는 보라색이고, 광류만으로 이은 프레임은 점선으로 표시합니다.
+Python에서는 `HazardPipeline(enable_motion_labels=True, enable_motion_recovery=True)`의 `last_recovered_movements`로,
+영상 예제에서는 JSON의 `recovered_movements`로 확인할 수 있습니다. 위험도 평가는 `tracking_data`를 받습니다.
+
+`--recover-motion`의 추가 단서로 밀집 광류를 사용합니다. 검출 관측이 세 번 이상 이어진 후보의 위치와 밀집 광류 영역이
+두 프레임 연속 일치할 때 보조 `moving` 근거로 사용합니다. 정지 판정이 있으면 이 단서를 사용하지 않습니다.
+화면에는 복구한 물체 박스를 그리고, 이 단서로 표시된 항목은 JSON에 `motion_evidence="dense"`로 기록합니다.
 
 ### 걸음 흔들림 보정
 

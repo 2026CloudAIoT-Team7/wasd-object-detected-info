@@ -12,8 +12,23 @@ dependencies = ["numpy"]
 
 [project.optional-dependencies]
 fast = ["scipy"]                          # 추적기의 헝가리안 할당 (없으면 탐욕 할당)
-pc = ["ultralytics", "opencv-python"]     # PC 시험용 검출기, 동영상 예제
+pc = ["ultralytics>=8.4", "opencv-python", "torch", "torchvision"]  # YOLO26 검출기, 동영상 예제
 dev = ["pytest"]
+
+[dependency-groups]
+dev = ["object-detected-info[fast,pc,dev]"]
+
+[tool.uv.dependency-groups]
+dev = { requires-python = ">=3.12" }
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
+torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.setuptools]
 packages = ["object_detected_info"]
